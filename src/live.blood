@@ -29,6 +29,17 @@ pub struct PodMetric {
     pub mem_mi: f32
 }
 
+pub struct MetricsUpdate {
+    pub resources: Vec<Resource>,
+    pub ns_cpu_m: Vec<f32>,
+    pub ns_mem_mi: Vec<f32>,
+    pub cpu_m: f32,
+    pub mem_mi: f32,
+    pub cpu_frac: f32,
+    pub mem_frac: f32,
+    pub metrics_ok: bool,
+}
+
 pub struct LiveSummary {
     pub cpu_frac: f32
     pub mem_frac: f32
@@ -826,6 +837,21 @@ pub struct SnapshotJobPaths {
     pub status: str
 }
 
+pub struct MetricsJobPaths {
+    pub out: str
+    pub err: str
+    pub status: str
+}
+
+pub fn metrics_job_paths(id: u64) -> MetricsJobPaths needs { std.sys.Env } {
+    let base = "${live_jobs_dir()}/${id}.metrics"
+    MetricsJobPaths {
+        out: "${base}.out"
+        err: "${base}.err"
+        status: "${base}.status"
+    }
+}
+
 pub fn snapshot_job_paths(id: u64) -> SnapshotJobPaths needs { std.sys.Env } {
     let base = "${live_jobs_dir()}/${id}.snap"
     SnapshotJobPaths {
@@ -982,6 +1008,65 @@ pub fn finish_snapshot_job(id: u64, now_ns: i64, program: str) -> Result<LiveSna
     let metrics = if metrics_ok { parse_pod_metrics(read_text_or_empty(p.metrics)) } else { Vec.new() }
     let version = if sv == 0u64 { version_from_json(read_text_or_empty(p.version)) } else { "" }
     .Ok(assemble_snapshot(move resources, namespaces, nodes, metrics, metrics_ok, version))
+}
+
+pub fn metrics_job_ready(id: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = metrics_job_paths(id)
+    std.sys.Fs.exists(p.status) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn remove_metrics_job(id: u64) needs { std.sys.Fs, std.sys.Env } {
+    let p = metrics_job_paths(id)
+    let tmp = "${p.status}.tmp"
+    let files: [str; 4] = [p.out, p.err, p.status, tmp]
+    let i = 0u64
+    while i < files.len() {
+        let _ = try { std.sys.Fs.remove(files[i])?; true } catch { std.sys.IoError { .. } => false }
+        i += 1u64
+    }
+}
+
+/// Builds the lightweight metrics-only job script used by the fixed refresh timer.
+pub fn metrics_job_script(program: str, kubeconfig: str, ctx: str, id: u64, timeout: str) -> str needs { std.sys.Env } {
+    let p = metrics_job_paths(id)
+    let args: Vec<str> = ["get", "--raw", "/apis/metrics.k8s.io/v1beta1/pods"]
+    let cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, args, timeout)
+    let script = "if ${cmd} > ${shell_quote(p.out)} 2> ${shell_quote(p.err)}\nthen\n  code=0\nelse\n  code=$$?\nfi\n"
+    let tmp = "${p.status}.tmp"
+    script.push("printf '%s' \"$$code\" > ${shell_quote(tmp)} && mv ${shell_quote(tmp)} ${shell_quote(p.status)}\n")
+    script
+}
+
+pub fn spawn_metrics_job(program: str, kubeconfig: str, ctx: str, id: u64, timeout: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.make_dir_all(live_jobs_dir()) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't create the kubectl jobs folder.")
+    }
+    remove_metrics_job(id)
+    spawn_detached_shell(metrics_job_script(program, kubeconfig, ctx, id, timeout))
+}
+
+pub struct MetricsJobResult {
+    pub ok: bool
+    pub out: str
+    pub metrics: Vec<PodMetric>,
+    pub err: str,
+}
+
+pub fn finish_metrics_job(id: u64, program: str) -> MetricsJobResult needs { std.sys.Fs, std.sys.Env } {
+    let p = metrics_job_paths(id)
+    let status_text = read_text_or_empty(p.status).trim().clone()
+    let code = std.text.parse_u64(status_text) catch {
+        std.Malformed { .. } => 1u64,
+        std.Overflow { .. } => 1u64,
+    }
+    if code == 0u64 {
+        let out = read_text_or_empty(p.out)
+        let metrics = parse_pod_metrics(out)
+        MetricsJobResult { ok: true, out, metrics, err: "" }
+    } else {
+        let err = live_job_error(program, code, read_text_or_empty(p.err), read_text_or_empty(p.out))
+        MetricsJobResult { ok: false, out: "", metrics: Vec.new(), err }
+    }
 }
 
 pub fn parse_log_lines(text: str) -> Vec<str> {
@@ -2048,6 +2133,12 @@ fn metric_matches_controller(resource_name: str, resource_kind: str, pod_name: s
 fn apply_pod_metrics(move resources: Vec<Resource>, metrics: Vec<PodMetric>, metrics_ok: bool) -> Vec<Resource> {
     {
     let slots: [Resource] = resources.view_of_mut()
+    let z = 0u64
+    while z < slots.len() {
+        slots[z].cpu_m = 0.0
+        slots[z].mem_mi = 0.0
+        z += 1u64
+    }
     let m = 0u64
     while m < metrics.len() {
         let pm = metrics[m]
@@ -2184,6 +2275,37 @@ pub fn assemble_snapshot(
         version: final_version
     }
     LiveSnapshot { namespaces, resources, summary, ns_cpu_m, ns_mem_mi }
+}
+
+/// Re-applies a fresh metrics sample to existing inventory without replacing resources.
+pub fn apply_metrics_update(
+    move resources: Vec<Resource>,
+    namespaces: Vec<str>,
+    cpu_cap_m: f32,
+    mem_cap_mi: f32,
+    metrics: Vec<PodMetric>,
+    metrics_ok: bool,
+) -> MetricsUpdate {
+    let (ns_cpu_m, ns_mem_mi) = namespace_metric_totals(namespaces, metrics)
+    let updated_resources = apply_pod_metrics(move resources, metrics, metrics_ok)
+    let cpu_used = 0.0f32
+    let mem_used = 0.0f32
+    for i in 0..ns_cpu_m.len() {
+        cpu_used += ns_cpu_m[i]
+        mem_used += ns_mem_mi[i]
+    }
+    let cpu_frac = if cpu_cap_m > 0.0 && metrics_ok { std.f32.clamp(cpu_used / cpu_cap_m, 0.0, 1.0) } else { 0.0 }
+    let mem_frac = if mem_cap_mi > 0.0 && metrics_ok { std.f32.clamp(mem_used / mem_cap_mi, 0.0, 1.0) } else { 0.0 }
+    MetricsUpdate {
+        resources: updated_resources
+        ns_cpu_m
+        ns_mem_mi
+        cpu_m: cpu_used
+        mem_mi: mem_used
+        cpu_frac
+        mem_frac
+        metrics_ok
+    }
 }
 
 fn workload_args(include_ingress: bool) -> Vec<str> {
@@ -2775,13 +2897,7 @@ pub fn parse_live_detail(kind: str, name: str, ns: str, text: str, now_ns: i64) 
     .Ok(d)
 }
 
-fn apply_container_metrics(move containers: Vec<ContainerDetail>, text: str) -> Vec<ContainerDetail> {
-    let bytes = std.bytes.of_str(text)
-    let root = std.json.Cursor.new(bytes)
-    let arr = match cursor_field(root, "containers") {
-        .Some(x) => x,
-        .None => return containers
-    }
+fn merge_container_metrics_cursor(move containers: Vec<ContainerDetail>, arr: std.json.Cursor) -> Vec<ContainerDetail> {
     {
     let slots: [ContainerDetail] = containers.view_of_mut()
     let it = arr
@@ -2814,6 +2930,49 @@ fn apply_container_metrics(move containers: Vec<ContainerDetail>, text: str) -> 
             .None => break
         }
     }
+    }
+    containers
+}
+
+fn apply_container_metrics(move containers: Vec<ContainerDetail>, text: str) -> Vec<ContainerDetail> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let arr = match cursor_field(root, "containers") {
+        .Some(x) => x,
+        .None => return containers
+    }
+    merge_container_metrics_cursor(move containers, arr)
+}
+
+/// Updates an open Pod detail's container rows from the full metrics list response.
+pub fn apply_pod_container_metrics(move containers: Vec<ContainerDetail>, text: str, pod: str, ns: str) -> Vec<ContainerDetail> {
+    if containers.is_empty() || text.is_empty() {
+        return containers
+    }
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let items = match cursor_field(root, "items") {
+        .Some(x) => x,
+        .None => return containers
+    }
+    let it = items
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                let md = match cursor_field(el, "metadata") {
+                    .Some(x) => x,
+                    .None => continue
+                }
+                if cursor_str_or(md, "name", "") == pod && cursor_str_or(md, "namespace", "") == ns {
+                    if cursor_field(el, "containers") is .Some(arr) {
+                        return merge_container_metrics_cursor(move containers, arr)
+                    }
+                    return containers
+                }
+            }
+            .None => break
+        }
     }
     containers
 }

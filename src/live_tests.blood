@@ -241,6 +241,85 @@ test "assemble_snapshot links pod metrics to the longest matching workload and c
     assert empty.summary.cpu_frac == 0.0
 }
 
+test "metrics refresh replaces stale values and recomputes namespace and summary usage" {
+    let workloads = r#"{
+      "kind":"List",
+      "items":[
+        {"kind":"Deployment","metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"replicas":1,"template":{"spec":{"containers":[{"image":"shop/web:1.0"}]}}},
+         "status":{"readyReplicas":1,"availableReplicas":1,"updatedReplicas":1}},
+        {"kind":"Pod","metadata":{"name":"web-abc-123","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"nodeName":"n1","containers":[{"image":"shop/web:1.0"}]},
+         "status":{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":0}]}}
+      ]
+    }"#
+    let resources = match parse_workloads(workloads, test_now()) { .Ok(v) => v, .Err(_) => { assert false; Vec.new<Resource>() } }
+    let first = parse_pod_metrics(r#"{"items":[
+      {"metadata":{"name":"web-abc-123","namespace":"shop"},"containers":[{"name":"web","usage":{"cpu":"100m","memory":"128Mi"}}]}
+    ]}"#)
+    let nodes = NodeSummary { total: 1u64, ready: 1u64, alloc_cpu_m: 2_000.0, alloc_mem_mi: 4_096.0, alloc_pods: 110u64 }
+    let snap = assemble_snapshot(move resources, ["shop"], nodes, first, true, "v1.31.4")
+    assert snap.resources[0u64].cpu_text == "100.00m" && snap.resources[0u64].mem_text == "128.00Mi"
+
+    let second = parse_pod_metrics(r#"{"items":[
+      {"metadata":{"name":"web-abc-123","namespace":"shop"},"containers":[{"name":"web","usage":{"cpu":"400m","memory":"512Mi"}}]}
+    ]}"#)
+    let update = apply_metrics_update(
+        snap.resources.clone(),
+        snap.namespaces.clone(),
+        snap.summary.cpu_cap_m,
+        snap.summary.mem_cap_mi,
+        second,
+        true,
+    )
+    assert (update.resources[0u64].cpu_m - 400.0).abs() < 0.01 && (update.resources[0u64].mem_mi - 512.0).abs() < 0.01
+    assert update.resources[0u64].cpu_text == "400.00m" && update.resources[0u64].mem_text == "512.00Mi"
+    assert (update.resources[1u64].cpu_m - 400.0).abs() < 0.01 && update.resources[1u64].cpu_text == "400.00m"
+    assert (update.ns_cpu_m[0u64] - 400.0).abs() < 0.01 && (update.ns_mem_mi[0u64] - 512.0).abs() < 0.01
+    assert (update.cpu_m - 400.0).abs() < 0.01 && (update.mem_mi - 512.0).abs() < 0.01
+    assert (update.cpu_frac - 0.2).abs() < 0.001 && (update.mem_frac - 0.125).abs() < 0.001
+    assert update.metrics_ok
+
+    let unavailable = apply_metrics_update(
+        update.resources.clone(),
+        snap.namespaces.clone(),
+        snap.summary.cpu_cap_m,
+        snap.summary.mem_cap_mi,
+        Vec.new(),
+        false,
+    )
+    assert !unavailable.metrics_ok && unavailable.cpu_frac == 0.0 && unavailable.mem_frac == 0.0
+    assert unavailable.resources[0u64].cpu_text == "0.00m" && unavailable.resources[0u64].cpu_detail == "Metrics unavailable"
+    assert unavailable.ns_cpu_m[0u64] == 0.0 && unavailable.ns_mem_mi[0u64] == 0.0
+}
+
+test "metrics refresh updates matching Pod container rows only" {
+    let c1 = ContainerDetail { name: "web", image: "shop/web:1.0", is_init: false, ready: true, restarts: 0u64, cpu_m: 10.0, mem_mi: 20.0, status_text: "Running", status: .Healthy }
+    let c2 = ContainerDetail { name: "sidecar", image: "envoy:1.0", is_init: false, ready: true, restarts: 0u64, cpu_m: 1.0, mem_mi: 2.0, status_text: "Running", status: .Healthy }
+    let containers: Vec<ContainerDetail> = [c1, c2]
+    let text = r#"{"items":[
+      {"metadata":{"name":"other","namespace":"shop"},"containers":[{"name":"web","usage":{"cpu":"999m","memory":"999Mi"}}]},
+      {"metadata":{"name":"web-abc","namespace":"shop"},"containers":[{"name":"web","usage":{"cpu":"250m","memory":"128Mi"}}]}
+    ]}"#
+    let updated = apply_pod_container_metrics(containers.clone(), text, "web-abc", "shop")
+    assert (updated[0u64].cpu_m - 250.0).abs() < 0.01 && (updated[0u64].mem_mi - 128.0).abs() < 0.01
+    assert (updated[1u64].cpu_m - 1.0).abs() < 0.01 && (updated[1u64].mem_mi - 2.0).abs() < 0.01
+    let untouched = apply_pod_container_metrics(containers.clone(), text, "missing", "shop")
+    assert (untouched[0u64].cpu_m - 10.0).abs() < 0.01
+}
+
+test "metrics job script runs a lightweight metrics query with timeout" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-metrics-script")
+        let script = metrics_job_script("kubectl", "/tmp/a:/tmp/b", "demo", 77u64, "4s")
+        assert script.contains("KUBECONFIG='/tmp/a:/tmp/b'")
+        assert script.contains("'get' '--raw' '/apis/metrics.k8s.io/v1beta1/pods'")
+        assert script.contains("--request-timeout=4s")
+        assert script.contains("/tmp/plexus-metrics-script/jobs/77.metrics.out")
+        assert script.contains("/tmp/plexus-metrics-script/jobs/77.metrics.status")
+    }
+}
+
 test "settings JSON round-trips zoom, window size, and column widths with legacy defaults" {
     let encoded = std.json.encode(PersistedSettings {
         kubeconfig: "/tmp/kind config"

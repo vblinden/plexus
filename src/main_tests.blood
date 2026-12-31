@@ -1974,3 +1974,74 @@ test "settings removing the last kubeconfig clears the saved connection and retu
         assert saved.kubeconfigs.is_empty() && saved.kubeconfig.is_empty()
     }
 }
+
+
+test "fixed metrics timer samples metrics, updates usage, and marks metrics unavailable on failure" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-metrics-timer")
+        let s = live_refresh_state()
+        s.namespaces = ["shop"]
+        s.live_summary = .Some(LiveSummary {
+            cpu_frac: 0.0f32
+            mem_frac: 0.0f32
+            cpu_m: 0.0f32
+            mem_mi: 0.0f32
+            cpu_cap_m: 1_000.0f32
+            mem_cap_mi: 2_048.0f32
+            pods_used: 1u64
+            pods_cap: 110u64
+            nodes_ready: 1u64
+            nodes_total: 1u64
+            metrics_ok: false
+            version: "v1.37.2+orb1"
+        })
+        let row = extra_row("web-abc-123", "Pod", "shop", "1/1", "Running", .Healthy, "1m")
+        row.cpu_m = 999.0
+        row.mem_mi = 999.0
+        row.cpu_text = "999.00m"
+        row.mem_text = "999.00Mi"
+        s.resources = [row]
+        s.metrics_tick_on = true
+        let cmds = ui.Cmds.new<Msg>()
+        metrics_tick(mut s, mut cmds)
+        assert s.metrics_tick_on && s.metrics_job != 0u64 && s.metrics_context == "demo"
+        let id = s.metrics_job
+        let p = metrics_job_paths(id)
+        let metrics_json = r#"{"items":[{"metadata":{"name":"web-abc-123","namespace":"shop"},"containers":[{"name":"web","usage":{"cpu":"250m","memory":"256Mi"}}]}]}"#
+        std.sys.Fs.write(p.out, std.bytes.of_str(metrics_json))?
+        std.sys.Fs.write(p.status, std.bytes.of_str("0"))?
+        let cmds2 = ui.Cmds.new<Msg>()
+        poll_metrics_job(mut s, id, mut cmds2)
+        assert s.metrics_job == 0u64 && s.metrics_context.is_empty()
+        assert s.resources[0u64].cpu_text == "250.00m" && s.resources[0u64].mem_text == "256.00Mi"
+        assert (s.resources[0u64].cpu_m - 250.0).abs() < 0.01 && (s.resources[0u64].mem_mi - 256.0).abs() < 0.01
+        assert s.ns_cpu_m.len() == 1u64 && (s.ns_cpu_m[0u64] - 250.0).abs() < 0.01
+        assert s.ns_mem_mi.len() == 1u64 && (s.ns_mem_mi[0u64] - 256.0).abs() < 0.01
+        match s.live_summary {
+            .Some(sum) => {
+                assert sum.metrics_ok
+                assert (sum.cpu_frac - 0.25).abs() < 0.001 && (sum.mem_frac - 0.125).abs() < 0.001
+                assert (sum.cpu_m - 250.0).abs() < 0.01 && (sum.mem_mi - 256.0).abs() < 0.01
+                assert sum.version == "v1.37.2+orb1" && sum.pods_cap == 110u64
+            }
+            .None => assert false
+        }
+
+        let fail_id = 9090u64
+        let fail_p = metrics_job_paths(fail_id)
+        std.sys.Fs.write(fail_p.err, std.bytes.of_str("metrics-server unavailable"))?
+        std.sys.Fs.write(fail_p.status, std.bytes.of_str("1"))?
+        s.metrics_job = fail_id
+        s.metrics_started_ns = 1u64
+        s.metrics_context = "demo"
+        let cmds3 = ui.Cmds.new<Msg>()
+        poll_metrics_job(mut s, fail_id, mut cmds3)
+        assert s.metrics_job == 0u64
+        assert s.resources[0u64].cpu_text == "0.00m" && s.resources[0u64].cpu_detail == "Metrics unavailable"
+        assert (s.ns_cpu_m[0u64] - 0.0).abs() < 0.001
+        match s.live_summary {
+            .Some(sum) => assert !sum.metrics_ok && sum.cpu_frac == 0.0 && sum.mem_frac == 0.0,
+            .None => assert false
+        }
+    }
+}

@@ -37,6 +37,7 @@ Click any application or resource row to replace the list with a full resource p
 - **Responsive detail loading** — opening a Pod or workload and switching tabs spawns detached background `kubectl` jobs and polls their output, so clicks update the UI immediately with loading states instead of freezing the window.
 - **Background update work** — GitHub release checks and update downloads run on a dedicated background worker, so the workspace never waits on the network or on unpacking an update.
 - **Background refresh** — `⌘R` / Refresh cluster data and the snapshot reload after a live action run as detached snapshot jobs instead of blocking the UI thread. Existing inventory stays interactive, the sidebar shows **Refreshing…**, and an unreachable cluster times out without freezing the window (snapshot jobs use a 5-second watchdog and periodic retries).
+- **Periodic live metrics sampling** — while a live workspace is connected, a lightweight detached job samples `/apis/metrics.k8s.io/v1beta1/pods` every 5 seconds, independent of inventory watch events or manual refreshes. Each sample replaces stale CPU/memory values across Browse, namespace usage, Utilization cards, resource Overviews, and open Pod container rows. If metrics-server is unavailable, the UI marks metrics unavailable without disconnecting the cluster.
 - **Settings and merged kubeconfigs** — press `⌘,` or click **Settings** in the sidebar (also available from the cluster picker and context picker). The settings window is a large centered panel with sidebar sections for **Kubeconfigs**, **Appearance**, **Shortcuts**, and **About**; use the Kubeconfigs section to manage files. Add one or more files at once with the file picker or remove any file from the list; files are merged in order through `$KUBECONFIG`, where the first file that defines a context or cluster wins. Every live command, watch stream, log stream, detached job, embedded terminal session, and YAML edit uses the merged list, and changes apply immediately: a live workspace refreshes its contexts and restarts its watch stream, or returns to the context picker if the active context disappeared. Missing or unreadable files show an inline error and leave the previous working list active.
 - **Zoom** — `⌘+` / `⌘=` zoom in, `⌘-` zoom out, and `⌘0` resets the UI scale (75%–160%) without restarting Plexus. The chosen zoom is saved to settings and restored on every launch, including demo and onboarding.
 - **Resizable table and remembered window** — Browse columns scale with the window width, and dragging any header divider resizes the column pair (with a resize cursor). When a namespace is selected in the sidebar, the redundant Namespace column is hidden and its width is redistributed across the remaining columns; selecting all namespaces brings it back. Column widths and window size are saved to settings and restored on the next launch.
@@ -58,7 +59,7 @@ Click any application or resource row to replace the list with a full resource p
 - **Kubeconfig discovery** — runs `kubectl config view -o json` with `$KUBECONFIG` set to the configured file list, merging contexts from every configured file and listing each context with its cluster, server, and default namespace.
 - **Live inventory** — one `kubectl get` call loads the initial snapshot of CronJobs, Jobs, Deployments, StatefulSets, DaemonSets, Pods, Services, Ingresses, ConfigMaps, and ServiceAccounts across all namespaces; Nodes and namespaces degrade gracefully when RBAC is limited. A persistent Kubernetes watch stream then signals changes and triggers detached background snapshot resyncs, keeping the workspace up to date without fixed-interval inventory polling.
 - **Status inference** — Deployment availability/rollouts, StatefulSet revisions, DaemonSet readiness, Job completion/failure reasons, CronJob activity/suspension, Pod waiting reasons (CrashLoopBackOff, ImagePullBackOff, etc.), Service types, and Ingress addresses all inform the status column and sorting.
-- **Metrics** — Pod usage comes from `metrics-server`, both for the inventory snapshot and per-Pod container rows inside Pod detail; if metrics-server is absent, the UI still works and marks metrics as unavailable.
+- **Metrics** — Pod usage comes from `metrics-server`, both for the inventory snapshot and per-Pod container rows inside Pod detail, and refreshes on a fixed 5-second timer independent of inventory changes; if metrics-server is absent, the UI still works and marks metrics as unavailable.
 - **Live Utilization** — CPU and memory come from real pod usage against node allocatable capacity, pod allocation from node pod capacity, pod counts from live Pod objects, and namespace rows from real per-namespace totals. Live cards show the current level plainly instead of inventing history.
 - **Context switching** — the sidebar header lists all contexts from the merged kubeconfig files. Switching saves the new context after a successful connection.
 - **Quiet namespaces** — default Kubernetes/plumbing namespaces (`default`, `kube-public`, `kube-node-lease`, `local`, Rancher dashboard/impersonation namespaces) and namespaces with no workloads are dimmed and sorted to the bottom of the sidebar while still remaining selectable.
@@ -140,7 +141,7 @@ blood run
 # Start OrbStack Kubernetes and seed it with the live demo resources
 scripts/seed-orbstack-demo.sh
 
-# Run all 104 unit and headless UI tests
+# Run all 108 unit and headless UI tests
 blood test
 
 # Build a binary
@@ -188,7 +189,6 @@ Installed copies of `Plexus.app` check `https://api.github.com/repos/vblinden/pl
 
 ## Current limits and next steps
 
-- **Metrics refresh on inventory changes** — `metrics-server` does not support watch streams, so live CPU/memory values refresh when an inventory watch event triggers a snapshot resync or when you press `⌘R`; they are not sampled on a fixed timer.
 - **Line-level selection** — log and YAML copying selects whole rows (click or Shift-click); partial character selection inside a row is not available yet.
 - **Single terminal drawer** — Open Shell and Edit YAML share one bottom-third tabbed terminal drawer backed by `kubectl` and a PTY; split panes and tab drag-reordering are not available yet.
 - **All Resources is built-ins plus Secret metadata** — the list covers the common built-in workloads, networking, config, storage, policy, quota, and RBAC objects, plus Secrets from namespace/name/type/creation-time metadata only (secret values are never shown or stored in job files). Arbitrary CRDs are not listed yet, and scaling and port-forwarding are not wired yet.
@@ -196,4 +196,4 @@ Installed copies of `Plexus.app` check `https://api.github.com/repos/vblinden/pl
 - **Kubeconfig order** — merged kubeconfig files are evaluated in list order (first definition wins); Settings can add and remove files but does not drag-reorder them yet, so remove and re-add a file to move it later in the list.
 - **Self-update requires the packaged app** — the updater swaps the running `Plexus.app` bundle from `Plexus.app.zip`; a raw `build/plexus` binary still checks for updates and shows the button, but installing reports that updates can only be installed from the packaged app. Update checks run at launch and every six hours (there is no separate manual-check screen yet).
 
-Natural next steps: periodic metrics sampling for live utilization history, terminal split panes and tab reordering, scaling and port-forward controls, and a manual update-check control.
+Natural next steps: collecting metrics history for live utilization charts, terminal split panes and tab reordering, scaling and port-forward controls, and a manual update-check control.

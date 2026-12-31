@@ -6,6 +6,9 @@ pub const FACE_OPENMONO: u8 = 16u8
 const SIDEBAR_W: f32 = 396.0
 const WATCH_TICK_MS: i64 = 150i64
 const WATCH_RETRY_MS: i64 = 5000i64
+const METRICS_REFRESH_MS: i64 = 5000i64
+const METRICS_POLL_MS: i64 = 55i64
+const METRICS_WATCHDOG_NS: u64 = 5_000_000_000u64
 const LIVE_POLL_POLL_MS: i64 = 55i64
 const LIVE_POLL_TIMEOUT_NS: u64 = 5_000_000_000u64
 const LOG_STREAM_TICK_MS: i64 = 200i64
@@ -219,6 +222,11 @@ pub struct AppState {
     watch_context: str
     watch_offset: u64
     watch_gen: u64
+    metrics_job: u64
+    metrics_started_ns: u64
+    metrics_context: str
+    metrics_gen: u64
+    metrics_tick_on: bool
     poll_job: u64
     poll_started_ns: u64
     poll_context: str
@@ -345,6 +353,8 @@ pub enum Msg {
     HoverTip { text: str, x: f32, y: f32 }
     WatchTick { gen: u64 }
     WatchRetry { gen: u64 }
+    MetricsTick { gen: u64 }
+    PollMetricsJob { id: u64 }
     LogsPollTick { gen: u64 }
     TerminalTick { gen: u64 }
     TerminalKey { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
@@ -446,6 +456,11 @@ fn blank_state() -> AppState {
         watch_context: ""
         watch_offset: 0u64
         watch_gen: 0u64
+        metrics_job: 0u64
+        metrics_started_ns: 0u64
+        metrics_context: ""
+        metrics_gen: 0u64
+        metrics_tick_on: false
         poll_job: 0u64
         poll_started_ns: 0u64
         poll_context: ""
@@ -517,6 +532,11 @@ fn enter_demo(mut s: AppState) {
     s.watch_pid = 0u32
     s.watch_context = ""
     s.watch_offset = 0u64
+    s.metrics_gen += 1u64
+    s.metrics_job = 0u64
+    s.metrics_started_ns = 0u64
+    s.metrics_context = ""
+    s.metrics_tick_on = false
     s.poll_job = 0u64
     s.poll_started_ns = 0u64
     s.connection_lost = false
@@ -6236,6 +6256,7 @@ fn poll_snapshot_refresh(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs
 }
 
 fn stop_live_watch(mut s: AppState) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    stop_metrics_sampling(mut s)
     s.watch_gen += 1u64
     if s.watch_job != 0u64 {
         stop_watch_stream(s.watch_job, s.watch_pid)
@@ -6244,6 +6265,138 @@ fn stop_live_watch(mut s: AppState) needs { std.sys.Process, std.sys.Fs, std.sys
     s.watch_pid = 0u32
     s.watch_context = ""
     s.watch_offset = 0u64
+}
+
+fn stop_metrics_sampling(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    s.metrics_gen += 1u64
+    s.metrics_tick_on = false
+    if s.metrics_job != 0u64 {
+        remove_metrics_job(s.metrics_job)
+    }
+    s.metrics_job = 0u64
+    s.metrics_started_ns = 0u64
+    s.metrics_context = ""
+}
+
+fn start_metrics_sampling(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    if s.connecting || !(s.mode is .Workspace) || !(s.source is .Live) {
+        return
+    }
+    s.metrics_tick_on = true
+    let gen = s.metrics_gen
+    cmds.after(std.time.millis(METRICS_REFRESH_MS), .MetricsTick { gen })
+}
+
+fn metrics_tick(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !(s.mode is .Workspace) || !(s.source is .Live) || s.connecting {
+        s.metrics_tick_on = false
+        return
+    }
+    let gen = s.metrics_gen
+    cmds.after(std.time.millis(METRICS_REFRESH_MS), .MetricsTick { gen })
+    if s.connection_lost || s.metrics_job != 0u64 {
+        return
+    }
+    let ctx = match s.contexts.get_cloned(s.cluster_ix) {
+        .Some(c) => c
+        .None => return
+    }
+    let program = kubectl_program()
+    let kc = s.kubeconfig_path.clone()
+    let id = next_live_job_id(mut s)
+    match spawn_metrics_job(program, kc, ctx.name.clone(), id, "4s") {
+        .Ok(_) => {
+            s.metrics_job = id
+            s.metrics_started_ns = std.sys.Clock.now()
+            s.metrics_context = ctx.name
+            cmds.after(std.time.millis(METRICS_POLL_MS), .PollMetricsJob { id })
+        }
+        .Err(_) => {}
+    }
+}
+
+fn apply_live_metrics(mut s: AppState, out: str, metrics: Vec<PodMetric>, metrics_ok: bool) {
+    let cap_cpu = if s.live_summary is .Some(sum) { sum.cpu_cap_m } else { 0.0 }
+    let cap_mem = if s.live_summary is .Some(sum) { sum.mem_cap_mi } else { 0.0 }
+    let resources = std.mem.replace(mut s.resources, Vec.new<Resource>())
+    let update = apply_metrics_update(move resources, s.namespaces, cap_cpu, cap_mem, metrics, metrics_ok)
+    s.resources = move update.resources
+    s.ns_cpu_m = move update.ns_cpu_m
+    s.ns_mem_mi = move update.ns_mem_mi
+    if s.live_summary is .Some(sum) {
+        let next = LiveSummary {
+            cpu_frac: update.cpu_frac
+            mem_frac: update.mem_frac
+            cpu_m: update.cpu_m
+            mem_mi: update.mem_mi
+            cpu_cap_m: sum.cpu_cap_m
+            mem_cap_mi: sum.mem_cap_mi
+            pods_used: sum.pods_used
+            pods_cap: sum.pods_cap
+            nodes_ready: sum.nodes_ready
+            nodes_total: sum.nodes_total
+            metrics_ok: update.metrics_ok
+            version: sum.version.clone()
+        }
+        s.live_summary = .Some(next)
+    }
+    if current_detail(s) is .Some(d) {
+        if d.kind == "Pod" && d.detail_loaded {
+            let d2 = d
+            if metrics_ok && !out.is_empty() {
+                let updated = apply_pod_container_metrics(d2.containers.clone(), out, d2.name, d2.ns)
+                d2.containers = updated
+            } else if !metrics_ok {
+                for i in 0..d2.containers.len() {
+                    d2.containers[i].cpu_m = 0.0
+                    d2.containers[i].mem_mi = 0.0
+                }
+            }
+            replace_top_detail(mut s, move d2)
+        }
+    }
+}
+
+fn poll_metrics_job(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.metrics_job != id {
+        remove_metrics_job(id)
+        return
+    }
+    if !(s.mode is .Workspace) || !(s.source is .Live) || s.connecting {
+        remove_metrics_job(id)
+        s.metrics_job = 0u64
+        s.metrics_started_ns = 0u64
+        s.metrics_context = ""
+        return
+    }
+    if !metrics_job_ready(id) {
+        let now = std.sys.Clock.now()
+        if s.metrics_started_ns != 0u64 && now >= s.metrics_started_ns && now - s.metrics_started_ns >= METRICS_WATCHDOG_NS {
+            remove_metrics_job(id)
+            s.metrics_job = 0u64
+            s.metrics_started_ns = 0u64
+            s.metrics_context = ""
+            return
+        }
+        cmds.after(std.time.millis(METRICS_POLL_MS), .PollMetricsJob { id })
+        return
+    }
+    let program = kubectl_program()
+    let result = finish_metrics_job(id, program)
+    remove_metrics_job(id)
+    let expected = s.metrics_context.clone()
+    s.metrics_job = 0u64
+    s.metrics_started_ns = 0u64
+    s.metrics_context = ""
+    let ctx_name = if s.cluster_ix < s.clusters.len() { s.clusters[s.cluster_ix].name.clone() } else { "" }
+    if expected != ctx_name {
+        return
+    }
+    if result.ok {
+        apply_live_metrics(mut s, result.out, result.metrics, true)
+    } else {
+        apply_live_metrics(mut s, "", Vec.new(), false)
+    }
 }
 
 fn start_live_watch(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -6267,6 +6420,7 @@ fn start_live_watch(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Pro
             s.watch_gen += 1u64
             let gen = s.watch_gen
             cmds.after(std.time.millis(WATCH_TICK_MS), .WatchTick { gen })
+            start_metrics_sampling(mut s, mut cmds)
         }
         .Err(err) => {
             mark_connection_lost(mut s, err)
@@ -8071,6 +8225,14 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
                 }
             }
         }
+        .MetricsTick { gen } => {
+            if gen == s.metrics_gen && s.metrics_tick_on {
+                metrics_tick(mut s, mut cmds)
+            }
+        }
+        .PollMetricsJob { id } => {
+            poll_metrics_job(mut s, id, mut cmds)
+        }
         .LogsPollTick { gen } => {
             if gen == s.log_tick_gen && live_logs_ready_to_stream(s) {
                 sync_live_log_stream(mut s, mut cmds)
@@ -8771,6 +8933,12 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .OnboardingPickFile => {}
         .OnboardingConnect => {}
         .ChangeKubeconfig => {}
+        .MetricsTick { gen } => {
+            let _ = gen
+        }
+        .PollMetricsJob { id } => {
+            let _ = id
+        }
         .OpenSettings => {
             s.settings_open = true
             s.settings_error = ""
@@ -9262,6 +9430,7 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
                 if win_dirty { let _ = save_window_size(s.window_w, s.window_h) }
                 if s.log_stream_job != 0u64 { stop_log_stream(s.log_stream_job, s.log_stream_pid) }
                 if s.watch_job != 0u64 { stop_watch_stream(s.watch_job, s.watch_pid) }
+                stop_metrics_sampling(mut s)
                 terminal_cleanup(mut s)
                 clean = true
                 return 2u8
@@ -9286,6 +9455,7 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
                         if win_dirty { let _ = save_window_size(s.window_w, s.window_h) }
                         if s.log_stream_job != 0u64 { stop_log_stream(s.log_stream_job, s.log_stream_pid) }
                         if s.watch_job != 0u64 { stop_watch_stream(s.watch_job, s.watch_pid) }
+                        stop_metrics_sampling(mut s)
                         terminal_cleanup(mut s)
                         clean = true
                         return 0u8
@@ -9371,6 +9541,7 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
     if s.watch_job != 0u64 {
         stop_watch_stream(s.watch_job, s.watch_pid)
     }
+    stop_metrics_sampling(mut s)
     terminal_cleanup(mut s)
     0u8
 }
