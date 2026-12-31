@@ -1,0 +1,1527 @@
+/// Regression tests for Plexus's demo inventory, navigation history, and core UI paths.
+namespace plexus
+
+fn test_cmds() -> ui.Cmds<Msg> {
+    ui.Cmds.new<Msg>()
+}
+
+fn test_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    cmds
+}
+
+fn send(mut s: AppState, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, move msg, mut cmds)
+}
+
+fn demo_ix(s: AppState, kind: str, name: str, ns: str) -> u64 {
+    let i = 0u64
+    while i < s.resources.len() {
+        if s.resources[i].kind == kind && s.resources[i].name == name && s.resources[i].ns == ns {
+            return i
+        }
+        i += 1u64
+    }
+    assert false
+    std.u64.MAX
+}
+
+fn demo_web_ix(s: AppState) -> u64 {
+    demo_ix(s, "Deployment", "web", "shop")
+}
+
+priv struct UpdateRec {
+    checks: u64 = 0
+    installs: u64 = 0
+    install_url: str = ""
+    install_root: str = ""
+    outcome: Option<UpdateOutcome> = .None
+}
+
+priv fn new_update_rec() -> std.sync.Shared<std.sync.Mutex<UpdateRec>> {
+    std.sync.Shared.new_mutex<UpdateRec>(UpdateRec {})
+}
+
+priv fn recorded_updates(rec: std.sync.Shared<std.sync.Mutex<UpdateRec>>) -> UpdateRec {
+    std.sync.Shared.with_mutex<UpdateRec, UpdateRec>(rec, |mut r: UpdateRec| -> UpdateRec { r.clone() })
+}
+
+priv fn set_update_outcome(rec: std.sync.Shared<std.sync.Mutex<UpdateRec>>, outcome: UpdateOutcome) {
+    std.sync.Shared.with_mutex<UpdateRec, ()>(rec, |mut r: UpdateRec| -> () { r.outcome = .Some(outcome.clone()) })
+}
+
+priv layer RecordingUpdateWorker(rec: std.sync.Shared<std.sync.Mutex<UpdateRec>>): UpdateWorker {
+    fn check() -> () {
+        std.sync.Shared.with_mutex<UpdateRec, ()>(rec, |mut r: UpdateRec| -> () { r.checks += 1u64 })
+    }
+
+    fn install(url: str, root: str) -> () {
+        std.sync.Shared.with_mutex<UpdateRec, ()>(rec, |mut r: UpdateRec| -> () {
+            r.installs += 1u64
+            r.install_url = url.clone()
+            r.install_root = root.clone()
+        })
+    }
+
+    fn poll() -> Option<UpdateOutcome> {
+        std.sync.Shared.with_mutex<UpdateRec, Option<UpdateOutcome>>(rec, |mut r: UpdateRec| -> Option<UpdateOutcome> {
+            std.mem.take(mut r.outcome)
+        })
+    }
+
+    fn close() -> () {}
+}
+
+test "demo topology mirrors the OrbStack cluster" {
+    let cs = clusters()
+    assert cs.len() == 1u64
+    assert cs[0u64].name == "demo" && cs[0u64].context == "orbstack" && cs[0u64].connected
+    assert cs[0u64].version == "v1.37.2+orb1" && cs[0u64].nodes == 1u64
+    let nss = build_namespaces("")
+    assert nss.len() == 6u64
+    assert nss[0u64] == "data" && nss[1u64] == "default" && nss[4u64] == "kube-system" && nss[5u64] == "shop"
+
+    let rs = build_resources("")
+    assert rs.len() == 27u64
+    let apps = visible(rs, nss, true, std.u64.MAX, "", true)
+    assert apps.len() == 8u64
+    // One failing Deployment, then healthy Deployments, StatefulSet, CronJob, and Job.
+    assert rs[apps[0u64]].name == "broken" && rs[apps[0u64]].kind == "Deployment" && rs[apps[0u64]].status is .Failed
+    assert rs[apps[1u64]].name == "web" && rs[apps[1u64]].kind == "Deployment" && rs[apps[1u64]].status is .Healthy
+    assert rs[apps[2u64]].name == "coredns" && rs[apps[2u64]].ns == "kube-system"
+    assert rs[apps[4u64]].name == "metrics-server" && rs[apps[4u64]].kind == "Deployment"
+    assert rs[apps[5u64]].name == "db" && rs[apps[5u64]].kind == "StatefulSet" && rs[apps[5u64]].ns == "data"
+    assert rs[apps[6u64]].name == "nightly" && rs[apps[6u64]].kind == "CronJob"
+    assert rs[apps[7u64]].name == "migrate-ok" && rs[apps[7u64]].kind == "Job" && rs[apps[7u64]].status_text == "Complete"
+
+    let all = visible(rs, nss, false, std.u64.MAX, "", true)
+    assert all.len() == 27u64
+    assert cluster_failed_apps(rs) == 1u64
+    assert cluster_progressing_apps(rs) == 0u64
+    assert cluster_healthy_apps(rs) == 7u64
+}
+
+test "search is case-insensitive and combines with namespace and tab filters" {
+    assert contains_ci("OrbStack", "stack")
+    assert !contains_ci("OrbStack", "zzz")
+    let s = initial_state()
+    let shop_ix = 5u64
+    let scoped = visible(s.resources, s.namespaces, true, shop_ix, "", true)
+    assert scoped.len() == 4u64
+    let migrate = visible(s.resources, s.namespaces, true, shop_ix, "MIGRATE", true)
+    assert migrate.len() == 1u64
+    assert s.resources[migrate[0u64]].name == "migrate-ok"
+    let cron = visible(s.resources, s.namespaces, true, std.u64.MAX, "cronjob", true)
+    assert cron.len() == 1u64 && s.resources[cron[0u64]].name == "nightly"
+    let crash = visible(s.resources, s.namespaces, false, shop_ix, "crashloop", true)
+    assert crash.len() == 1u64 && s.resources[crash[0u64]].kind == "Pod"
+    let coredns = visible(s.resources, s.namespaces, false, std.u64.MAX, "coredns", true)
+    assert coredns.len() == 3u64
+    let no_apps = visible(s.resources, s.namespaces, true, 1u64, "", true)
+    assert no_apps.is_empty()
+}
+
+test "status sorting toggles direction" {
+    let s = initial_state()
+    let desc = visible(s.resources, s.namespaces, true, std.u64.MAX, "", true)
+    let asc = visible(s.resources, s.namespaces, true, std.u64.MAX, "", false)
+    assert s.resources[desc[0u64]].status is .Failed
+    assert s.resources[asc[0u64]].status is .Healthy
+    assert s.resources[desc[desc.len() - 1u64]].status is .Healthy
+    assert s.resources[asc[asc.len() - 1u64]].status is .Failed
+}
+
+test "navigation records history, truncates forward entries, and back/forward restore snapshots" {
+    let s = initial_state()
+    send(mut s, .Nav { screen: .Utilization })
+    assert s.screen is .Utilization && s.nav_ix == 1u64 && s.nav_history.len() == 2u64
+    send(mut s, .PickNamespace { ix: 5u64 })
+    assert s.screen is .Browse && s.ns_ix == 5u64 && s.nav_ix == 2u64
+    send(mut s, .PickTab { tab: .AllResources })
+    assert s.tab is .AllResources && s.nav_ix == 3u64
+    send(mut s, .HistoryBack)
+    assert s.tab is .Applications && s.ns_ix == 5u64 && s.screen is .Browse
+    send(mut s, .HistoryBack)
+    assert s.screen is .Utilization && s.ns_ix == std.u64.MAX
+    send(mut s, .HistoryForward)
+    assert s.screen is .Browse && s.ns_ix == 5u64
+    // Picking a different tab at the restored point drops the old forward branch.
+    send(mut s, .PickTab { tab: .AllResources })
+    assert s.nav_history.len() == 4u64 && s.nav_ix == 3u64
+    send(mut s, .HistoryForward)
+    assert s.nav_ix == 3u64
+    // Picking the active namespace again clears the filter.
+    send(mut s, .PickNamespace { ix: 5u64 })
+    assert s.ns_ix == std.u64.MAX && s.tab is .AllResources && s.nav_ix == 4u64
+}
+
+test "restart updates the selected resource and raises a dismissible notice" {
+    let s = initial_state()
+    send(mut s, .SelectResource { ix: 0u64 })
+    assert s.selected is .Some(0u64)
+    send(mut s, .RestartResource)
+    assert s.resources[0u64].status_text == "Triggering"
+    assert s.resources[0u64].status is .Progressing
+    assert s.resources[0u64].restarts == 1u64
+    assert s.notice is .Some(n) && n.id == 1u64 && n.tone is .Ok
+    if s.notice is .Some(n) {
+        assert n.text.contains("Restart requested")
+        send(mut s, .DismissNotice { id: n.id })
+    }
+    assert s.notice is .None
+
+    let coredns_ix = demo_ix(s, "Deployment", "coredns", "kube-system")
+    send(mut s, .SelectResource { ix: coredns_ix })
+    send(mut s, .RestartResource)
+    assert s.resources[coredns_ix].status_text == "Restarting"
+    assert s.resources[coredns_ix].restarts == 1u64
+}
+
+test "delete asks for confirmation, marks the resource, and reload restores it" {
+    let s = initial_state()
+    let web_ix = demo_web_ix(s)
+    send(mut s, .SelectResource { ix: web_ix })
+    send(mut s, .RequestDelete)
+    assert s.confirm_delete
+    send(mut s, .CancelDelete)
+    assert !s.confirm_delete && s.selected is .Some(web_ix) && !s.resources[web_ix].deleted
+    send(mut s, .RequestDelete)
+    send(mut s, .ConfirmDelete)
+    assert s.resources[web_ix].deleted
+    assert s.selected is .None && !s.confirm_delete
+    assert s.notice is .Some(n) && n.text.contains("Removed web")
+    let apps = visible(s.resources, s.namespaces, true, std.u64.MAX, "", true)
+    assert apps.len() == 7u64
+    send(mut s, .ReloadData)
+    assert !s.resources[web_ix].deleted
+    assert visible(s.resources, s.namespaces, true, std.u64.MAX, "", true).len() == 8u64
+}
+
+test "demo cluster picker lists only the demo context" {
+    let s = initial_state()
+    assert s.clusters.len() == 1u64 && s.clusters[0u64].name == "demo"
+    send(mut s, .ToggleClusterMenu)
+    assert s.cluster_menu
+    send(mut s, .PickCluster { ix: 0u64 })
+    assert s.cluster_ix == 0u64 && !s.cluster_menu
+}
+
+test "review issues returns to applications sorted by status" {
+    let s = initial_state()
+    send(mut s, .Nav { screen: .Utilization })
+    send(mut s, .PickRange { ix: 0u64 })
+    assert s.util_range == 0u64
+    send(mut s, .SearchChanged { text: "broken" })
+    send(mut s, .ReviewIssues)
+    assert s.screen is .Browse && s.tab is .Applications
+    assert s.ns_ix == std.u64.MAX && s.query.is_empty() && s.sort_desc
+}
+
+test "ui: headless browse frame opens the utilization screen and navigates back" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(256u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert sh.presented == 1u64
+
+    let nav_util = ui.key("root").child("shell").child("sidebar").child("nav").child("nav_util")
+    assert w.rect_of(nav_util) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: nav_util }, draw, test_on)
+    assert s.screen is .Utilization
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("shell").child("main").child("topbar").child("center").child("range_tabs").child("items").child("range_1h")) is .Some(_)
+
+    let back = ui.key("root").child("shell").child("main").child("topbar").child("history").child("back")
+    w.input_with(mut s, ui.Input.Activate { id: back }, draw, test_on)
+    assert s.screen is .Browse
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+test "ui: cluster menu switches context, row opens a detail page, Escape goes back" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let trigger = ui.key("root").child("shell").child("sidebar").child("cluster_area").child("cluster_trigger")
+    w.input_with(mut s, ui.Input.Activate { id: trigger }, draw, test_on)
+    assert s.cluster_menu
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let panel = ui.key("root").child("cluster_menu_layer").child("anchor").child("panel")
+    let option0 = panel.child("cluster_option").index(0u64)
+    assert w.rect_of(option0) is .Some(_)
+    assert w.rect_of(panel.child("head")) is .None
+    assert w.rect_of(panel.child("footnote")) is .None
+    w.input_with(mut s, ui.Input.Activate { id: option0 }, draw, test_on)
+    assert s.cluster_ix == 0u64 && !s.cluster_menu
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Clicking an application row opens its detail page instead of the old side drawer.
+    let row0 = ui.key("root").child("shell").child("main").child("browse").child("table_body").child("rows").child("resource").index(0u64).child("content")
+    assert w.rect_of(row0) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: row0 }, draw, test_on)
+    assert s.details.len() == 1u64 && s.selected is .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("shell").child("main").child("detail_scroll")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("detail_head").child("head_right").child("detail_more")) is .Some(_)
+
+    w.input_with(mut s, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, test_on)
+    assert s.details.is_empty()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("shell").child("main").child("browse")) is .Some(_)
+}
+
+test "ui: detail overflow menu deletes a resource through the confirmation dialog" {
+    let s = initial_state()
+    let web_ix = demo_web_ix(s)
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    send(mut s, .OpenDetailTab { ix: web_ix, tab: .Overview })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let detail = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner")
+    let more = detail.child("detail_head").child("head_right").child("detail_more")
+    assert w.rect_of(more) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: more }, draw, test_on)
+    assert s.detail_menu
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let del = ui.key("root").child("detail_menu_layer").child("anchor").child("panel").child("dm_delete")
+    assert w.rect_of(del) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: del }, draw, test_on)
+    assert s.confirm_delete && s.selected is .Some(web_ix)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let confirm_btn = ui.key("root").child("confirm_layer").child("center").child("panel").child("buttons").child("confirm_delete")
+    assert w.rect_of(confirm_btn) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: confirm_btn }, draw, test_on)
+    assert s.resources[web_ix].deleted && s.selected is .None
+    assert s.details.is_empty()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("shell").child("main").child("browse")) is .Some(_)
+}
+
+test "ui: deployment detail opens pods, logs, events, YAML, and nested pod detail with back stack" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Overview })
+    assert s.details.len() == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Tabs live in the top bar; Logs, Events, and YAML load their data in demo mode.
+    let tabs = ui.key("root").child("shell").child("main").child("topbar").child("center").child("detail_tabs").child("items")
+    assert w.rect_of(tabs.child("tab_logs")) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: tabs.child("tab_logs") }, draw, test_on)
+    assert s.details.len() == 1u64
+    assert s.details[0u64].tab is .Logs && s.details[0u64].logs_loaded && !s.details[0u64].logs.is_empty()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("shell").child("main").child("log_scroll")) is .Some(_)
+
+    // The Logs pod picker opens above the detail page and closes with Escape.
+    let picker = ui.key("root").child("shell").child("main").child("topbar").child("right").child("log_pod_picker")
+    assert w.rect_of(picker) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: picker }, draw, test_on)
+    assert s.details[0u64].log_pod_menu
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("log_pod_menu_layer")) is .Some(_)
+    w.input_with(mut s, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, test_on)
+    assert !s.details[0u64].log_pod_menu
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    w.input_with(mut s, ui.Input.Activate { id: tabs.child("tab_events") }, draw, test_on)
+    assert s.details.len() == 1u64
+    assert s.details[0u64].tab is .Events && s.details[0u64].events_loaded
+    w.input_with(mut s, ui.Input.Activate { id: tabs.child("tab_yaml") }, draw, test_on)
+    assert s.details.len() == 1u64
+    assert s.details[0u64].tab is .Yaml && s.details[0u64].yaml_loaded && !s.details[0u64].yaml_text.is_empty()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("shell").child("main").child("yaml_scroll")) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: tabs.child("tab_overview") }, draw, test_on)
+    assert s.details.len() == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // The pod row's ellipsis opens the same menu as a right-click; View logs drills into the pod.
+    let pod_more = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("pods_section").child("pod_table").child("pod_rows").child("pod_row_wrap").index(0u64).child("pod_row").child("c_menu").child("pod_more")
+    assert w.rect_of(pod_more) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: pod_more }, draw, test_on)
+    assert s.pod_menu is .Some(_)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let menu_panel = ui.key("root").child("pod_menu_layer").child("anchor").child("panel")
+    assert w.rect_of(menu_panel.child("pm_shell")) is .Some(_)
+    let menu_logs = menu_panel.child("pm_logs")
+    assert w.rect_of(menu_logs) is .Some(_)
+    assert w.rect_of(menu_panel.child("pm_delete")) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: menu_logs }, draw, test_on)
+    assert s.details.len() == 2u64 && s.details[1u64].kind == "Pod" && s.details[1u64].tab is .Logs && s.pod_menu is .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Back returns to the deployment detail, then back to the list; forward restores the pod.
+    let topbar_back = ui.key("root").child("shell").child("main").child("topbar").child("history").child("back")
+    w.input_with(mut s, ui.Input.Activate { id: topbar_back }, draw, test_on)
+    assert s.details.len() == 1u64 && s.details[0u64].kind == "Deployment"
+    w.input_with(mut s, ui.Input.Activate { id: topbar_back }, draw, test_on)
+    assert s.details.is_empty() && s.details_forward.len() == 2u64
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let topbar_fwd = ui.key("root").child("shell").child("main").child("topbar").child("history").child("forward")
+    w.input_with(mut s, ui.Input.Activate { id: topbar_fwd }, draw, test_on)
+    assert s.details.len() == 1u64 && s.details[0u64].kind == "Deployment"
+}
+
+test "ui: cmd-f focuses search and typing filters applications" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(256u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    for ch in "broken".chars() {
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch } }, draw, test_on)
+    }
+    assert s.query == "broken"
+    let list = visible(s.resources, s.namespaces, true, s.ns_ix, s.query, s.sort_desc)
+    assert list.len() == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let clear = ui.key("root").child("shell").child("main").child("topbar").child("right").child("search_box").child("search_clear")
+    assert w.rect_of(clear) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: clear }, draw, test_on)
+    assert s.query.is_empty()
+}
+
+fn test_context(name: str, cluster: str, server: str, space: str) -> KubeContext {
+    KubeContext { name: name.clone(), cluster: cluster.clone(), server: server.clone(), ns: space.clone() }
+}
+
+fn test_snapshot(namespaces: Vec<str>, resources: Vec<Resource>, cpu_cap: f32, mem_cap: f32, ns_cpu: Vec<f32>, ns_mem: Vec<f32>) -> LiveSnapshot {
+    let used_cpu = 0.0f32
+    let used_mem = 0.0f32
+    for i in 0..ns_cpu.len() { used_cpu += ns_cpu[i] }
+    for i in 0..ns_mem.len() { used_mem += ns_mem[i] }
+    let pods_used = 1u64
+    let pods_cap = 10u64
+    LiveSnapshot {
+        namespaces: namespaces.clone()
+        resources: resources.clone()
+        summary: LiveSummary {
+            cpu_frac: if cpu_cap > 0.0 { std.f32.clamp(used_cpu / cpu_cap, 0.0, 1.0) } else { 0.0 }
+            mem_frac: if mem_cap > 0.0 { std.f32.clamp(used_mem / mem_cap, 0.0, 1.0) } else { 0.0 }
+            cpu_m: used_cpu
+            mem_mi: used_mem
+            cpu_cap_m: cpu_cap
+            mem_cap_mi: mem_cap
+            pods_used
+            pods_cap
+            nodes_ready: 1u64
+            nodes_total: 1u64
+            metrics_ok: true
+            version: "v1.31.4"
+        }
+        ns_cpu_m: ns_cpu.clone()
+        ns_mem_mi: ns_mem.clone()
+    }
+}
+
+test "onboarding: context pick, back/cancel from workspace, and demo escape hatch" {
+    let s = blank_state()
+    assert s.mode is .Onboarding && s.onboarding_step == 0u64
+    s.kubeconfig_path = "/tmp/new-kubeconfig"
+    s.contexts = [test_context("kind", "kind", "https://127.0.0.1:6443", "default"), test_context("prod", "prod", "https://prod.example", "shop")]
+    s.onboarding_step = 1u64
+    send(mut s, .OnboardingPickContext { ix: 1u64 })
+    assert s.selected_context == 1u64
+    send(mut s, .OnboardingBack)
+    assert s.onboarding_step == 0u64 && s.mode is .Onboarding && s.contexts.is_empty()
+
+    // Entering onboarding from a live workspace keeps a backup and restores it on cancel.
+    let w = initial_state()
+    w.cluster_ix = 2u64
+    w.kubeconfig_path = "/tmp/original"
+    w.contexts = [test_context("kind", "kind", "https://127.0.0.1:6443", "default")]
+    w.backup_kubeconfig = w.kubeconfig_path.clone()
+    w.backup_contexts = w.contexts.clone()
+    w.backup_cluster_ix = w.cluster_ix
+    w.mode = .Onboarding
+    w.onboarding_from_workspace = true
+    w.kubeconfig_path = "/tmp/other"
+    w.contexts = [test_context("other", "other", "https://other", "default")]
+    w.onboarding_step = 1u64
+    send(mut w, .OnboardingBack)
+    assert w.mode is .Workspace && w.onboarding_from_workspace == false
+    assert w.kubeconfig_path == "/tmp/original" && w.contexts.len() == 1u64 && w.contexts[0u64].name == "kind"
+    assert w.cluster_ix == 2u64 && w.backup_kubeconfig.is_empty()
+
+    // Demo escape hatch always lands in the demo workspace.
+    let d = blank_state()
+    d.onboarding_error = "boom"
+    send(mut d, .OnboardingUseDemo)
+    assert d.mode is .Workspace && d.source is .Demo
+    assert d.clusters.len() == 1u64 && d.namespaces.len() == 6u64 && d.resources.len() == 27u64
+    assert d.onboarding_error.is_empty() && d.live_summary.is_none()
+}
+
+test "enter_live installs clusters and snapshots, preserves filters on refresh, and resets when switching" {
+    let s = blank_state()
+    let info = KubeconfigInfo {
+        contexts: [test_context("kind", "kind-cluster", "https://127.0.0.1:6443", "shop"), test_context("prod", "prod-cluster", "https://prod.example", "default")]
+        current: "kind"
+    }
+    let snap1 = test_snapshot(
+        ["alpha", "beta"],
+        [extra_row("web", "Deployment", "beta", "2/2", "Available", .Healthy, "2d")],
+        2000.0, 4096.0, [500.0, 1500.0], [1024.0, 3072.0],
+    )
+    enter_live(mut s, info, 0u64, move snap1, true)
+    assert s.mode is .Workspace && s.source is .Live
+    assert s.clusters.len() == 2u64 && s.cluster_ix == 0u64
+    assert s.clusters[0u64].name == "kind" && s.clusters[0u64].is_live && s.clusters[0u64].connected
+    assert s.clusters[0u64].version == "v1.31.4" && s.clusters[0u64].nodes == 1u64
+    assert s.clusters[1u64].name == "prod" && !s.clusters[1u64].connected && s.clusters[1u64].version.is_empty()
+    assert s.namespaces.len() == 2u64 && s.resources.len() == 1u64
+    assert s.ns_ix == std.u64.MAX && s.screen is .Browse && s.tab is .Applications
+    assert s.live_summary is .Some(sum) && sum.pods_cap == 10u64
+    assert s.ns_cpu_m.len() == 2u64
+
+    // Refresh keeps the current view, query, and the namespace chosen by name.
+    s.tab = .AllResources
+    s.screen = .Utilization
+    s.query = "web"
+    s.ns_ix = 1u64
+    let snap2 = test_snapshot(
+        ["alpha", "beta", "gamma"],
+        [extra_row("web", "Deployment", "beta", "2/2", "Available", .Healthy, "2d"), extra_row("api", "Service", "gamma", "—", "ClusterIP", .Healthy, "1d")],
+        2000.0, 4096.0, [500.0, 1500.0, 0.0], [1024.0, 3072.0, 0.0],
+    )
+    enter_live(mut s, KubeconfigInfo { contexts: s.contexts.clone(), current: "kind" }, 0u64, move snap2, false)
+    assert s.tab is .AllResources && s.screen is .Utilization && s.query == "web"
+    assert s.namespaces.len() == 3u64 && s.ns_ix == 1u64 && s.resources.len() == 2u64
+    assert s.selected is .None && !s.confirm_delete
+
+    // If the selected namespace disappears, the filter is cleared.
+    let snap3 = test_snapshot(["alpha"], Vec.new(), 2000.0, 4096.0, [500.0], [1024.0])
+    enter_live(mut s, KubeconfigInfo { contexts: s.contexts.clone(), current: "kind" }, 0u64, move snap3, false)
+    assert s.ns_ix == std.u64.MAX && s.tab is .AllResources && s.query == "web"
+}
+
+test "live utilization rows use real namespace totals against cluster capacity" {
+    let s = blank_state()
+    let info = KubeconfigInfo { contexts: [test_context("kind", "kind", "https://127.0.0.1:6443", "default")], current: "kind" }
+    let snap = test_snapshot(
+        ["alpha", "beta"],
+        [extra_row("web", "Deployment", "beta", "2/2", "Available", .Healthy, "2d")],
+        2000.0, 4096.0, [500.0, 1500.0], [1024.0, 3072.0],
+    )
+    enter_live(mut s, info, 0u64, move snap, true)
+    let rows = usage_rows(s)
+    assert rows.len() == 2u64
+    // beta uses 75% CPU and 75% memory, so it sorts ahead of alpha (25% each).
+    assert rows[0u64].name == "beta" && (rows[0u64].cpu - 0.75).abs() < 0.001 && (rows[0u64].mem - 0.75).abs() < 0.001
+    assert rows[0u64].total == 1u64
+    assert rows[1u64].name == "alpha" && (rows[1u64].cpu - 0.25).abs() < 0.001 && rows[1u64].total == 0u64
+}
+
+test "display path helpers shorten the home folder and find file names" {
+    assert abbreviate_path("/Users/ada/.kube/config") == "~/.kube/config"
+    assert abbreviate_path("/tmp/kind config.yaml") == "/tmp/kind config.yaml"
+    assert abbreviate_path("/Users/ada") == "/Users/ada"
+    assert file_tail("/Users/ada/.kube/config") == "config"
+    assert file_tail("kind-config.yaml") == "kind-config.yaml"
+}
+
+test "ui: onboarding step two selects a context, Escape goes back, and demo enters the workspace" {
+    let s = blank_state()
+    s.kubeconfig_path = "/tmp/kubeconfig-test.yaml"
+    s.contexts = [test_context("kind", "kind", "https://127.0.0.1:6443", "default"), test_context("staging", "staging-cluster", "https://staging.example", "shop")]
+    s.selected_context = 0u64
+    s.onboarding_step = 1u64
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let card = ui.key("root").child("onboarding").child("onb_scroll").child("onb_main").child("onb_card")
+    let opt1 = card.child("onb_contexts").child("onb_context_scroll").child("onb_context_list").child("context_option").index(1u64)
+    assert w.rect_of(opt1) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: opt1 }, draw, test_on)
+    assert s.selected_context == 1u64 && s.onboarding_step == 1u64
+
+    // Escape triggers the pure Back path: initial onboarding returns to step one of welcome.
+    w.input_with(mut s, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, test_on)
+    assert s.onboarding_step == 0u64 && s.mode is .Onboarding && s.contexts.is_empty()
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let demo = ui.key("root").child("onboarding").child("onb_scroll").child("onb_main").child("onb_card").child("onb_welcome").child("onb_demo")
+    assert w.rect_of(demo) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: demo }, draw, test_on)
+    assert s.mode is .Workspace && s.source is .Demo && s.clusters.len() == 1u64
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("shell").child("main").child("browse")) is .Some(_)
+}
+
+test "ui: command-plus and command-minus adjust the UI scale with bounds and reset" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: '=' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.ui_scale_milli == 1100u64
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: '=' }, mods: ui.Mods { cmd: true, shift: true } }, draw, test_on)
+    assert s.ui_scale_milli == 1200u64
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: '-' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.ui_scale_milli == 1100u64
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: '0' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.ui_scale_milli == 1000u64
+    send(mut s, .ZoomOut)
+    send(mut s, .ZoomOut)
+    send(mut s, .ZoomOut)
+    assert s.ui_scale_milli == 750u64
+    send(mut s, .ZoomIn)
+    assert s.ui_scale_milli == 850u64
+    let i = 0u64
+    while i < 20u64 {
+        send(mut s, .ZoomIn)
+        i += 1u64
+    }
+    assert s.ui_scale_milli == 1600u64
+}
+
+test "detail logs and YAML support line selection and copy state" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Logs })
+    send(mut s, .DetailSelectLine { line: 2u64, extend: false })
+    assert s.details[0u64].sel_anchor == 2u64 && s.details[0u64].sel_head == 2u64
+    send(mut s, .DetailSelectLine { line: 5u64, extend: true })
+    assert s.details[0u64].sel_anchor == 2u64 && s.details[0u64].sel_head == 5u64
+    let (lo, hi, has) = detail_sel_bounds(s.details[0u64])
+    assert has && lo == 2u64 && hi == 5u64 && detail_line_selected(lo, hi, has, 3u64)
+    assert !detail_line_selected(lo, hi, has, 6u64)
+    send(mut s, .DetailTab { tab: .Yaml })
+    assert s.details[0u64].sel_anchor == std.u64.MAX
+    send(mut s, .DetailSelectLine { line: 1u64, extend: false })
+    assert s.details[0u64].sel_anchor == 1u64
+}
+
+test "ui: clicking a log row selects it" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Logs })
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let rows = ui.key("root").child("shell").child("main").child("log_scroll").child("log_lines").child("log_line")
+    let r0 = match w.rect_of(rows.index(1u64)) { .Some(r) => r, .None => { assert false; return } }
+    w.input_with(mut s, ui.Input.Down { x: r0.x + 20.0, y: r0.y + 8.0 }, draw, test_on)
+    assert s.details[0u64].sel_anchor == 1u64 && s.details[0u64].sel_head == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let copy_btn = ui.key("root").child("shell").child("main").child("topbar").child("right").child("detail_copy")
+    assert w.rect_of(copy_btn) is .Some(_)
+}
+
+test "connecting loader's Go to context picker cancels and shows context picker" {
+    let s = initial_state()
+    s.mode = .Onboarding
+    s.onboarding_step = 0u64
+    s.kubeconfig_path = "/tmp/kube.yaml"
+    s.contexts = [test_context("kind-plexus", "kind-plexus", "https://127.0.0.1:6443", "shop")]
+    s.selected_context = 0u64
+    s.connecting = true
+    s.connecting_job = 42u64
+    s.connecting_origin = 0u8
+    s.connecting_context = "kind-plexus"
+    s.connecting_ctx_ix = 0u64
+    send(mut s, .GoToContextPicker)
+    assert !s.connecting && s.connecting_job == 0u64
+    assert s.mode is .Onboarding && s.onboarding_step == 1u64
+    assert s.onboarding_error.is_empty() && s.selected_context == 0u64
+    assert s.contexts.len() == 1u64 && s.kubeconfig_path == "/tmp/kube.yaml"
+}
+
+test "table columns scale with window width and drag resizes column pairs" {
+    let base = table_cols(1000.0f32, default_col_widths(), true)
+    let wide = table_cols(1500.0f32, default_col_widths(), true)
+    let avail_narrow = table_avail(1000.0f32)
+    let avail_wide = table_avail(1500.0f32)
+    assert (avail_narrow - 952.0).abs() < 0.001 && (avail_wide - 1452.0).abs() < 0.001
+    assert ((base.name + base.kind + base.ns + base.pods + base.cpu + base.mem + base.status) - avail_narrow).abs() < 0.05
+    assert ((wide.name / base.name) - (avail_wide / avail_narrow)).abs() < 0.001
+    assert ((wide.status / base.status) - (avail_wide / avail_narrow)).abs() < 0.001
+    let hidden = table_cols(1000.0f32, default_col_widths(), false)
+    assert hidden.ns == 0.0 && !hidden.show_ns
+    assert ((hidden.name + hidden.kind + hidden.pods + hidden.cpu + hidden.mem + hidden.status) - avail_narrow).abs() < 0.05
+    assert hidden.name > base.name && hidden.kind > base.kind
+
+    let s = initial_state()
+    send(mut s, .ColumnHover { over: true })
+    assert s.col_hover
+    send(mut s, .ColumnDrag { col: 0u64, next_col: 1u64, phase: 0u8, dx: 0.0, avail: 1000.0 })
+    assert s.col_drag_active && s.col_drag_col == 0u64
+    send(mut s, .ColumnDrag { col: 0u64, next_col: 1u64, phase: 1u8, dx: 50.0, avail: 1000.0 })
+    assert (s.col_widths[0u64] - 0.30).abs() < 0.001 && (s.col_widths[1u64] - 0.06).abs() < 0.001
+    send(mut s, .ColumnDrag { col: 0u64, next_col: 1u64, phase: 1u8, dx: 5000.0, avail: 1000.0 })
+    assert (s.col_widths[0u64] - 0.325).abs() < 0.001 && (s.col_widths[1u64] - 0.035).abs() < 0.001
+    send(mut s, .ColumnDrag { col: 0u64, next_col: 1u64, phase: 3u8, dx: 0.0, avail: 1000.0 })
+    assert !s.col_drag_active && (s.col_widths[0u64] - 0.25).abs() < 0.001 && !s.col_hover
+
+    send(mut s, .ColumnDrag { col: 3u64, next_col: 4u64, phase: 0u8, dx: 0.0, avail: 1000.0 })
+    send(mut s, .ColumnDrag { col: 3u64, next_col: 4u64, phase: 1u8, dx: 15.0, avail: 1000.0 })
+    let before = s.col_widths.clone()
+    send(mut s, .ColumnDrag { col: 3u64, next_col: 4u64, phase: 2u8, dx: 15.0, avail: 1000.0 })
+    assert !s.col_drag_active && (s.col_widths[3u64] - (before[3u64])).abs() < 0.0001
+    assert before[3u64] > 0.06 && before[4u64] < 0.125
+}
+
+test "ui: dragging a table header handle resizes the column and shows resize cursor intent" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let handle = ui.key("root").child("shell").child("main").child("browse").child("table_header_wrap").child("table_header").child("h_name").child("resize_row").child("handle")
+    let r = match w.rect_of(handle) { .Some(x) => x, .None => { assert false; return } }
+    let hx = r.x + r.w * 0.5
+    let hy = r.y + r.h * 0.5
+    let start0 = s.col_widths[0u64]
+    let start1 = s.col_widths[1u64]
+    w.input_with(mut s, .Move { x: hx, y: hy }, draw, test_on)
+    assert s.col_hover && s.col_drag_active == false
+    w.input_with(mut s, .Down { x: hx, y: hy }, draw, test_on)
+    assert s.col_drag_active && s.col_drag_col == 0u64
+    w.input_with(mut s, .Move { x: hx + 60.0, y: hy }, draw, test_on)
+    assert s.col_widths[0u64] > start0 + 0.01 && s.col_widths[1u64] < start1 - 0.01
+    w.input_with(mut s, .Up { x: hx + 60.0, y: hy }, draw, test_on)
+    assert !s.col_drag_active && s.col_hover == false
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(handle) is .Some(_)
+}
+
+test "ui: detail title is mouse-selectable and copies the selection" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Overview })
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let title = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("detail_head").child("titles").child("name")
+    let r = match w.rect_of(title) { .Some(x) => x, .None => { assert false; return } }
+    let y = r.y + r.h * 0.5
+    w.input_with(mut s, .Move { x: r.x + 4.0, y }, draw, test_on)
+    w.input_with(mut s, .Down { x: r.x + 4.0, y }, draw, test_on)
+    apply_pending_text_drag(mut w, mut s)
+    w.input_with(mut s, .Move { x: r.x + 90.0, y }, draw, test_on)
+    apply_pending_text_drag(mut w, mut s)
+    assert w.eph.selection is .Some(_)
+    w.input_with(mut s, .Up { x: r.x + 90.0, y }, draw, test_on)
+    apply_pending_text_drag(mut w, mut s)
+    w.input_with(mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    let full: str = s.resources[demo_web_ix(s)].name.clone()
+    assert !w.clipboard.is_empty() && full.contains(w.clipboard)
+}
+
+test "live poll snapshots update inventory while preserving selection, namespace, and history" {
+    let s = initial_state()
+    s.source = .Live
+    s.contexts = [test_context("demo", "orbstack", "https://127.0.0.1:6443", "shop")]
+    s.cluster_ix = 0u64
+    let old_ns_count = s.namespaces.len()
+    let old_ns_name = s.namespaces[2u64].clone()
+    send(mut s, .PickNamespace { ix: 2u64 })
+    let target = s.resources[0u64].clone()
+    s.selected = .Some(0u64)
+    s.confirm_delete = true
+    let new_ns_name = "aaa-new-namespace"
+    let ns_new: Vec<str> = [new_ns_name]
+    for i in 0..old_ns_count {
+        ns_new.push(s.namespaces[i].clone())
+    }
+    let resources_new: Vec<Resource> = []
+    let extra = target.clone()
+    extra.name = "aaa-new-pod"
+    extra.kind = "Pod"
+    extra.status = .Healthy
+    extra.status_text = "Running"
+    resources_new.push(move extra)
+    for i in 0..s.resources.len() {
+        resources_new.push(s.resources[i].clone())
+    }
+    let snap = LiveSnapshot {
+        namespaces: move ns_new
+        resources: move resources_new
+        summary: LiveSummary {
+            cpu_frac: 0.42f32
+            mem_frac: 0.55f32
+            cpu_m: 420.0f32
+            mem_mi: 550.0f32
+            cpu_cap_m: 1_000.0f32
+            mem_cap_mi: 1_000.0f32
+            pods_used: 12u64
+            pods_cap: 60u64
+            nodes_ready: 3u64
+            nodes_total: 3u64
+            metrics_ok: true
+            version: "v1.32.1"
+        }
+        ns_cpu_m: [10.0f32]
+        ns_mem_mi: [20.0f32]
+    }
+    apply_poll_snapshot(mut s, move snap)
+    assert s.resources.len() > old_ns_count
+    assert s.selected is .Some(1u64)
+    assert s.resources[1u64].name == target.name && s.resources[1u64].kind == target.kind
+    assert s.confirm_delete
+    assert s.ns_ix == 3u64 && s.namespaces[s.ns_ix].clone() == old_ns_name
+    assert s.nav_history[s.nav_ix].ns_ix == 3u64
+    assert s.clusters[s.cluster_ix].connected
+    match s.live_summary {
+        .Some(sum) => assert sum.version == "v1.32.1" && sum.nodes_total == 3u64 && (sum.cpu_frac - 0.42).abs() < 0.001,
+        .None => assert false
+    }
+}
+
+test "connection loss is visible in the workspace banner and clears on reconnect snapshot" {
+    let s = initial_state()
+    s.source = .Live
+    s.contexts = [test_context("demo", "orbstack", "https://127.0.0.1:6443", "shop")]
+    s.cluster_ix = 0u64
+    mark_connection_lost(mut s, "dial tcp: connection refused")
+    assert s.connection_lost && s.connection_error == "dial tcp: connection refused"
+    assert !s.clusters[s.cluster_ix].connected
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let banner = ui.key("root").child("shell").child("main").child("connection_banner_wrap").child("connection_banner")
+    assert w.rect_of(banner) is .Some(_)
+    let state_error = ui.key("root").child("shell").child("sidebar").child("cluster_area").child("cluster_trigger").child("labels").child("state_error")
+    assert w.rect_of(state_error) is .Some(_)
+
+    let resources_new: Vec<Resource> = []
+    for i in 0..s.resources.len() {
+        resources_new.push(s.resources[i].clone())
+    }
+    let snap = LiveSnapshot {
+        namespaces: s.namespaces.clone()
+        resources: move resources_new
+        summary: LiveSummary {
+            cpu_frac: 0.1f32
+            mem_frac: 0.2f32
+            cpu_m: 100.0f32
+            mem_mi: 200.0f32
+            cpu_cap_m: 1_000.0f32
+            mem_cap_mi: 1_000.0f32
+            pods_used: 5u64
+            pods_cap: 50u64
+            nodes_ready: 1u64
+            nodes_total: 1u64
+            metrics_ok: true
+            version: "v1.32.1"
+        }
+        ns_cpu_m: []
+        ns_mem_mi: []
+    }
+    apply_poll_snapshot(mut s, move snap)
+    s.connection_lost = false
+    s.connection_error = ""
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(banner) is .None
+    assert w.rect_of(state_error) is .None
+    assert s.clusters[s.cluster_ix].connected
+}
+
+
+test "poll watchdog detects a stalled cluster request after five seconds" {
+    assert !live_poll_timed_out(0u64, 10_000_000_000u64)
+    assert !live_poll_timed_out(1_000u64, 1_000u64 + 4_999_999_999u64)
+    assert live_poll_timed_out(1_000u64, 1_000u64 + 5_000_000_000u64)
+    assert live_poll_timed_out(1_000u64, 1_000u64 + 12_000_000_000u64)
+    assert !live_poll_timed_out(2_000u64, 1_000u64)
+}
+
+test "accepting a delete optimistically hides the resource, closes confirm, and prunes its detail" {
+    let s = initial_state()
+    let web_ix = demo_web_ix(s)
+    send(mut s, .OpenDetailTab { ix: web_ix, tab: .Overview })
+    assert s.details.len() == 1u64
+    s.selected = .Some(web_ix)
+    s.confirm_delete = true
+    s.detail_menu = true
+    let name = accept_delete_locally(mut s, web_ix)
+    assert name == s.resources[web_ix].name
+    assert s.resources[web_ix].deleted
+    assert s.selected is .None && !s.confirm_delete && !s.detail_menu
+    assert s.details.is_empty()
+    let list = visible(s.resources, s.namespaces, true, std.u64.MAX, "", true)
+    for i in 0..list.len() {
+        assert list[i] != web_ix
+    }
+}
+
+test "ui: pod context menu opens at the click point and clamps inside the window" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Overview })
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    // Find a pod in this deployment, then anchor the menu at an arbitrary click point.
+    let list = visible(s.resources, s.namespaces, false, std.u64.MAX, "", true)
+    let pod_ix = list[0u64]
+    s.pod_menu = .Some(pod_ix)
+    s.pod_menu_x = 700.0f32
+    s.pod_menu_y = 420.0f32
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let panel = ui.key("root").child("pod_menu_layer").child("anchor").child("panel")
+    let r = match w.rect_of(panel) { .Some(x) => x, .None => { assert false; return } }
+    assert (r.x - 700.0).abs() < 1.0 && (r.y - 420.0).abs() < 1.0
+    // Near the bottom-right corner it shifts back inside the viewport.
+    s.pod_menu_x = 1470.0f32
+    s.pod_menu_y = 990.0f32
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let r2 = match w.rect_of(panel) { .Some(x) => x, .None => { assert false; return } }
+    assert r2.x + r2.w <= 1480.0 && r2.y + r2.h <= 1000.0
+    assert r2.x >= 12.0 && r2.y >= 12.0
+}
+
+test "logs follow scrolls to bottom, pauses on scroll up, and Follow resumes" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Logs })
+    let w = ui.Scene.open<Msg>(512u64, 1000.0, 520.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let scroll_id = ui.key("root").child("shell").child("main").child("log_scroll")
+    let _ = apply_logs_runtime(mut w, mut s, 1u64)
+    let range = match ui.Scene.scroll_range_of(w, scroll_id) { .Some(r) => r, .None => { assert false; return } }
+    assert range.most > 40.0
+    assert (ui.Scene.scroll_of(w, scroll_id) - range.most).abs() < 0.5
+    // Scrolling up pauses follow and shows the bottom-right Follow button.
+    let _ = ui.engine.Ephemera.scroll_by(mut w.eph, scroll_id, 0.0 - ui.Scene.scroll_of(w, scroll_id), range.most, 1u64)
+    let _ = apply_logs_runtime(mut w, mut s, 2u64)
+    assert !s.logs_follow
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let follow = ui.key("root").child("logs_follow_layer").child("log_follow_btn")
+    assert w.rect_of(follow) is .Some(_)
+    w.input_with(mut s, ui.Input.Activate { id: follow }, draw, test_on)
+    assert s.logs_follow
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = apply_logs_runtime(mut w, mut s, 3u64)
+    assert (ui.Scene.scroll_of(w, scroll_id) - range.most).abs() < 0.5
+}
+
+test "logs drag selects a line range across wrapped rows and Select All covers all lines" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Logs })
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let rows = ui.key("root").child("shell").child("main").child("log_scroll").child("log_lines").child("log_line")
+    let r3 = match w.rect_of(rows.index(3u64)) { .Some(r) => r, .None => { assert false; return } }
+    send(mut s, .DetailSelectLine { line: 1u64, extend: false })
+    s.logs_drag_active = true
+    s.logs_drag_phase = 2u8
+    s.logs_drag_y = r3.y + r3.h * 0.5
+    let _ = apply_logs_runtime(mut w, mut s, 1u64)
+    assert s.details[0u64].sel_anchor == 1u64 && s.details[0u64].sel_head == 3u64
+    send(mut s, .LogsPointer { phase: 3u8, line: 1u64, y: r3.y + r3.h * 0.5, extend: false })
+    let _ = apply_logs_runtime(mut w, mut s, 2u64)
+    assert !s.logs_drag_active
+    send(mut s, .DetailSelectAll)
+    assert s.details[0u64].sel_anchor == 0u64
+    assert s.details[0u64].sel_head == s.details[0u64].logs.len() - 1u64
+}
+
+test "log layout wraps long lines into fixed-height visual rows and chunks round-trip" {
+    let body = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
+    let d = base_detail("Deployment", "web", "shop", .Logs)
+    d.logs = ["[pod/web-0/main] ${body}", "[pod/web-0/main] short"]
+    let cw = 700.0f32
+    let (rows, chunks, mc) = compute_log_rows(d, cw)
+    assert mc >= 16u64 && mc < 80u64
+    assert rows.len() > 2u64 && chunks.len() == rows.len()
+    assert rows[0u64] == 0u64 && chunks[0u64] == 0u64 && chunks[1u64] == 1u64
+    let rebuilt = "${log_chunk_text(body, 0u64, mc)}${log_chunk_text(body, 1u64, mc)}${log_chunk_text(body, 2u64, mc)}${log_chunk_text(body, 3u64, mc)}${log_chunk_text(body, 4u64, mc)}${log_chunk_text(body, 5u64, mc)}"
+    assert rebuilt == body
+    assert rows[rows.len() - 1u64] == 1u64 && chunks[chunks.len() - 1u64] == 0u64
+    let filtered = d
+    filtered.log_query = "short"
+    let (frows, _, _) = compute_log_rows(filtered, cw)
+    assert frows.len() == 1u64 && frows[0u64] == 1u64
+}
+
+test "log stream key changes with pod, resource, selector, and context" {
+    let d = base_detail("Deployment", "web", "shop", .Logs)
+    d.selector = [("app", "web")]
+    let base_key = log_stream_key_for("/tmp/kube", "kind-dev", d.clone())
+    assert base_key == log_stream_key_for("/tmp/kube", "kind-dev", d.clone())
+    let other_pod = d.clone()
+    other_pod.log_pod = "web-abc-123"
+    assert log_stream_key_for("/tmp/kube", "kind-dev", other_pod) != base_key
+    let other_sel = d.clone()
+    other_sel.selector = [("app", "web2")]
+    assert log_stream_key_for("/tmp/kube", "kind-dev", other_sel) != base_key
+    assert log_stream_key_for("/tmp/kube", "prod", d.clone()) != base_key
+    assert log_stream_key_for("/tmp/other-kube", "kind-dev", d) != base_key
+}
+
+test "incremental log appends keep follow pinned without a stale-range jump" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Logs })
+    let w = ui.Scene.open<Msg>(512u64, 1000.0, 520.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let scroll_id = ui.key("root").child("shell").child("main").child("log_scroll")
+    let _ = apply_logs_runtime(mut w, mut s, 1u64)
+    let range = match ui.Scene.scroll_range_of(w, scroll_id) { .Some(r) => r, .None => { assert false; return } }
+    assert (ui.Scene.scroll_of(w, scroll_id) - range.most).abs() < 0.5
+    // Append like the live stream path does: rows are extended in the cache without marking it dirty.
+    let d = match current_detail(s) { .Some(x) => x, .None => return }
+    let old_len = d.logs.len()
+    d.logs.push(d.logs[0u64].clone())
+    append_log_layout_rows(mut s, d.clone(), old_len, d.logs.len())
+    replace_top_detail(mut s, move d)
+    assert s.logs_layout_valid && !s.logs_layout_dirty
+    let _ = apply_logs_runtime(mut w, mut s, 2u64)
+    let new_rows = s.logs_row_line.len().to_f32()
+    let want = std.f32.max(6.0f32 + new_rows * LOG_ROW_H + 24.0f32 - range.height, 0.0f32)
+    assert (s.logs_render_offset - want).abs() < 0.5
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let range2 = match ui.Scene.scroll_range_of(w, scroll_id) { .Some(r) => r, .None => { assert false; return } }
+    assert (range2.most - want).abs() < 0.01
+}
+
+test "ui: namespace column hides when a namespace is selected" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let header = ui.key("root").child("shell").child("main").child("browse").child("table_header_wrap").child("table_header")
+    assert w.rect_of(header.child("h_ns")) is .Some(_)
+    send(mut s, .PickNamespace { ix: 5u64 })
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(header.child("h_ns")) is .None
+    assert w.rect_of(header.child("h_name")) is .Some(_)
+    assert w.rect_of(header.child("h_kind")) is .Some(_)
+    // Clearing the namespace filter brings the column back.
+    send(mut s, .PickNamespace { ix: 5u64 })
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(header.child("h_ns")) is .Some(_)
+}
+
+test "log-free resource kinds hide the Logs pill" {
+    assert kind_supports_logs("Pod") && kind_supports_logs("Deployment") && kind_supports_logs("CronJob")
+    assert !kind_supports_logs("Secret") && !kind_supports_logs("ConfigMap") && !kind_supports_logs("Service") && !kind_supports_logs("PersistentVolumeClaim")
+    let s = initial_state()
+    let cm_ix = demo_ix(s, "ConfigMap", "web-config", "shop")
+    send(mut s, .OpenDetailTab { ix: cm_ix, tab: .Overview })
+    assert s.details.len() == 1u64 && s.details[0u64].kind == "ConfigMap"
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let tabs = ui.key("root").child("shell").child("main").child("topbar").child("center").child("detail_tabs").child("items")
+    assert w.rect_of(tabs.child("tab_overview")) is .Some(_)
+    assert w.rect_of(tabs.child("tab_logs")) is .None
+    assert w.rect_of(tabs.child("tab_events")) is .Some(_)
+    assert w.rect_of(tabs.child("tab_yaml")) is .Some(_)
+    // Trying to switch a ConfigMap to Logs is ignored.
+    send(mut s, .DetailTab { tab: .Logs })
+    assert s.details[0u64].tab is .Overview
+}
+
+test "live utilization topbar omits the snapshot and kubectl context pills" {
+    let s = blank_state()
+    let info = KubeconfigInfo { contexts: [test_context("kind", "kind", "https://127.0.0.1:6443", "default")], current: "kind" }
+    let snap = test_snapshot(["default"], Vec.new(), 2000.0, 4096.0, [500.0], [1024.0])
+    enter_live(mut s, info, 0u64, move snap, true)
+    s.screen = .Utilization
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let topbar = ui.key("root").child("shell").child("main").child("topbar")
+    assert w.rect_of(topbar.child("center").child("live_snapshot_chip")) is .None
+    assert w.rect_of(topbar.child("right").child("context_chip")) is .None
+    assert w.rect_of(topbar.child("center").child("range_tabs")) is .None
+}
+
+test "ui: double-clicking a selectable label selects and copies all of it without shifting" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Overview })
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let title = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("detail_head").child("titles").child("name")
+    let r = match w.rect_of(title) { .Some(x) => x, .None => { assert false; return } }
+    let px = r.x + 8.0
+    let py = r.y + r.h * 0.5
+    w.input_with(mut s, ui.Input.Down { x: px, y: py }, draw, test_on)
+    w.input_with(mut s, ui.Input.Down { x: px, y: py }, draw, test_on)
+    apply_pending_text_drag(mut w, mut s)
+    let full: str = s.resources[demo_web_ix(s)].name.clone()
+    assert w.eph.selection is .Some(_)
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert w.clipboard == full
+    // No horizontal field slide is applied to a focused selectable label.
+    let fid = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("detail_head").child("titles").child("name")
+    let _ = fid
+    assert w.slab.shown.field_slides.len() > 0u64
+    let slides = w.slab.shown.field_slides
+    for i in 0..slides.len() {
+        if slides[i].dx.abs() > 0.001 {
+            // Only fields in other parts of the screen may slide; the title itself must not.
+            assert false
+        }
+    }
+}
+
+test "find segments split case-insensitively and preserve surrounding text" {
+    let (pre, hit, post) = match find_segments("one-shop-acme-laravel-web", "WEB") {
+        .Some(x) => x,
+        .None => { assert false; return }
+    }
+    assert pre == "one-shop-acme-laravel-" && hit == "web" && post.is_empty()
+    let (pre2, hit2, post2) = match find_segments("kube-system", "sys") {
+        .Some(x) => x,
+        .None => { assert false; return }
+    }
+    assert pre2 == "kube-" && hit2 == "sys" && post2 == "tem"
+    assert find_segments("hello", "xyz") is .None
+    assert find_segments("hello", "") is .None
+}
+
+test "ui: cmd-f on utilization opens the find box, highlights matches, and Escape closes it" {
+    let s = initial_state()
+    send(mut s, .Nav { screen: .Utilization })
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let topbar = ui.key("root").child("shell").child("main").child("topbar")
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.screen is .Utilization && s.find_open
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(topbar.child("right").child("find_box").child("find")) is .Some(_)
+    let first_ns = match usage_rows(s).get_view(0u64) {
+        .Some(u) => u.name.clone(),
+        .None => { assert false; return }
+    }
+    for ch in first_ns.chars() {
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch } }, draw, test_on)
+    }
+    assert s.find_query == first_ns && s.screen is .Utilization
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let rows = ui.key("root").child("shell").child("main").child("util_scroll").child("util_inner").child("detail_cards").child("ns_usage_card").child("ns_usage_row")
+    let seen_hit = false
+    for i in 0..7u64 {
+        if w.rect_of(rows.index(i).child("content").child("c_ns").child("t").child("hit")) is .Some(_) {
+            seen_hit = true
+        }
+    }
+    assert seen_hit
+    w.input_with(mut s, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, test_on)
+    assert !s.find_open && s.find_query.is_empty() && s.screen is .Utilization
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(topbar.child("right").child("find_box")) is .None
+}
+
+test "ui: cmd-f on a detail page keeps the page open and highlights matching text" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Overview })
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let topbar = ui.key("root").child("shell").child("main").child("topbar")
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.details.len() == 1u64 && s.find_open
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(topbar.child("right").child("find_box").child("find")) is .Some(_)
+    for ch in "web".chars() {
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch } }, draw, test_on)
+    }
+    assert s.find_query == "web"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let title_hit = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("detail_head").child("titles").child("name").child("hit")
+    assert w.rect_of(title_hit) is .Some(_)
+    let pod_hit = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("pods_section").child("pod_table").child("pod_rows").child("pod_row_wrap").index(0u64).child("pod_row").child("c_name").child("t").child("hit")
+    assert w.rect_of(pod_hit) is .Some(_)
+    w.input_with(mut s, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, test_on)
+    assert !s.find_open && s.find_query.is_empty() && s.details.len() == 1u64
+}
+
+test "ui: log search highlights matching text in prefix and body with the yellow pill" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Logs })
+    assert s.details.len() == 1u64 && !s.details[0u64].logs.is_empty()
+    s.details[0u64].log_query = "GET"
+    s.logs_layout_dirty = true
+    s.logs_follow = false
+    s.logs_render_offset = 0.0f32
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let body_hit = ui.key("root").child("shell").child("main").child("log_scroll").child("log_lines").child("log_line").index(0u64).child("body").child("t").child("hit")
+    assert w.rect_of(body_hit) is .Some(_)
+}
+
+test "log scrollbar geometry tracks height, position, and hidden state" {
+    let top = log_bar_geom(400.0f32, 100u64, 0.0f32)
+    assert top.max_off > 1600.0f32 && top.track_h == 392.0f32
+    assert top.thumb_h > 70.0f32 && top.thumb_h < 80.0f32 && top.thumb_y == 0.0f32
+    let bottom = log_bar_geom(400.0f32, 100u64, top.max_off)
+    assert (bottom.thumb_y - bottom.travel).abs() < 0.01f32
+    let short = log_bar_geom(400.0f32, 5u64, 0.0f32)
+    assert short.max_off == 0.0f32 && short.track_h == 392.0f32
+}
+
+test "ui: logs show a scrollbar and clicking the track scrolls and pauses follow" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Logs })
+    let w = ui.Scene.open<Msg>(512u64, 1000.0, 520.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = apply_logs_runtime(mut w, mut s, 1u64)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let track = ui.key("root").child("logs_scrollbar_layer").child("log_sbar_track")
+    assert w.rect_of(track) is .Some(_)
+    assert w.rect_of(track.child("log_sbar_thumb")) is .Some(_)
+    let geom = log_bar_geom(s.logs_view_h, s.logs_row_line.len(), s.logs_render_offset)
+    assert geom.max_off > 0.0f32
+    assert s.logs_follow && (s.logs_render_offset - geom.max_off).abs() < 0.01f32
+    send(mut s, .LogsScrollbar { phase: 1u8, y: 0.0 })
+    assert !s.logs_follow && s.logs_scroll_pending
+    let _ = apply_logs_runtime(mut w, mut s, 2u64)
+    assert s.logs_render_offset < 5.0f32 && !s.logs_scroll_pending
+    send(mut s, .LogsScrollbar { phase: 1u8, y: geom.track_h })
+    assert s.logs_follow && s.logs_scroll_to > geom.max_off - 1.0f32
+}
+
+test "ui: deployment detail shows ingresses, config maps, and PVC sections" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Overview })
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let detail = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner")
+    assert w.rect_of(detail.child("ingresses_section").child("ingress_table")) is .Some(_)
+    assert w.rect_of(detail.child("ingresses_section").child("none")) is .None
+    assert w.rect_of(detail.child("pvcs_section").child("none")) is .Some(_)
+    let cm = detail.child("config_maps_section").child("config_map_card").index(0u64)
+    assert w.rect_of(cm.child("config_map_head").child("cm_title").child("name")) is .Some(_)
+    assert w.rect_of(cm.child("config_map_entries").child("cm_entry").index(0u64).child("c_key").child("t")) is .Some(_)
+    assert w.rect_of(cm.child("config_map_entries").child("cm_entry").index(0u64).child("c_val").child("t")) is .Some(_)
+}
+
+test "default, plumbing, and workload-free namespaces are muted in the sidebar" {
+    let s = initial_state()
+    assert namespace_is_muted(s, "default")
+    assert namespace_is_muted(s, "kube-node-lease")
+    assert namespace_is_muted(s, "kube-public")
+    assert namespace_is_muted(s, "brand-new-empty-namespace")
+    assert namespace_is_plumbing("default") && namespace_is_plumbing("kube-node-lease") && namespace_is_plumbing("kube-public") && namespace_is_plumbing("local")
+    assert !namespace_is_muted(s, "kube-system")
+    assert !namespace_is_muted(s, "shop")
+    assert !namespace_is_muted(s, "data")
+    // Adding non-workload objects to a default namespace does not un-mute it.
+    s.resources.push(extra_row("kubernetes", "Service", "default", "—", "ClusterIP", .Healthy, "1d"))
+    assert namespace_is_muted(s, "default")
+}
+
+test "sidebar namespace order moves muted namespaces below active ones" {
+    let s = initial_state()
+    let order = sidebar_namespace_order(s)
+    assert order.len() == s.namespaces.len()
+    let names: Vec<str> = []
+    for i in 0..order.len() {
+        names.push(s.namespaces[order[i]].clone())
+    }
+    assert names[0u64] == "data" || names[0u64] == "kube-system" || names[0u64] == "shop"
+    assert names[names.len() - 3u64] == "default"
+    assert names[names.len() - 2u64] == "kube-node-lease"
+    assert names[names.len() - 1u64] == "kube-public"
+}
+
+test "ui: muted namespaces render at the bottom of the sidebar" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let rows = ui.key("root").child("shell").child("sidebar").child("body").child("ns_scroll").child("ns_list").child("ns_row")
+    let active_row = match w.rect_of(rows.index(0u64)) { .Some(r) => r, .None => { assert false; return } }
+    let default_row = match w.rect_of(rows.index(3u64)) { .Some(r) => r, .None => { assert false; return } }
+    assert default_row.y > active_row.y
+}
+
+test "ui: padded selectable labels keep their full text width" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let heading = ui.key("root").child("shell").child("sidebar").child("body").child("ns_heading")
+    let r = match w.rect_of(heading) { .Some(x) => x, .None => { assert false; return } }
+    // "Namespaces" at 12.5 pt medium plus 10 pt horizontal padding on each side.
+    assert r.w > 90.0f32
+}
+
+test "ui: table header separators are centered in their handles" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let handle = ui.key("root").child("shell").child("main").child("browse").child("table_header_wrap").child("table_header").child("h_kind").child("resize_row").child("handle")
+    let hr = match w.rect_of(handle) { .Some(x) => x, .None => { assert false; return } }
+    let line = handle.child("line")
+    let lr = match w.rect_of(line) { .Some(x) => x, .None => { assert false; return } }
+    assert ((lr.x + lr.w) - (hr.x + hr.w)).abs() < 1.0f32
+    assert (lr.y + lr.h * 0.5 - (hr.y + hr.h * 0.5)).abs() < 1.0f32
+    let hdr_label = ui.key("root").child("shell").child("main").child("browse").child("table_header_wrap").child("table_header").child("h_kind").child("label_row").child("t")
+    let row_label = ui.key("root").child("shell").child("main").child("browse").child("table_body").child("rows").child("resource").index(0u64).child("content").child("c_kind").child("t")
+    let hl = match w.rect_of(hdr_label) { .Some(x) => x, .None => { assert false; return } }
+    let rl = match w.rect_of(row_label) { .Some(x) => x, .None => { assert false; return } }
+    assert (hl.x - rl.x).abs() < 0.5f32
+}
+
+test "ui: long ConfigMap values wrap instead of being ellipsized" {
+    let s = initial_state()
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Overview })
+    assert s.details.len() == 1u64 && s.details[0u64].config_maps.len() == 1u64
+    let long_val = "this-is-a-very-long-configuration-value-with-many-hyphenated-segments-and-more-text-to-force-wrapping-across-several-lines"
+    s.details[0u64].config_maps[0u64].data[0u64] = ("LONG_VALUE", long_val)
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let val = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("config_maps_section").child("config_map_card").index(0u64).child("config_map_entries").child("cm_entry").index(0u64).child("c_val").child("t")
+    let r = match w.rect_of(val) { .Some(x) => x, .None => { assert false; return } }
+    assert r.h > 30.0f32
+    let meta = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("config_maps_section").child("config_map_card").index(0u64).child("config_map_head").child("cm_title").child("meta")
+    assert w.rect_of(meta) is .None
+}
+
+test "ui: status hover tooltip shows full truncated status text and clears" {
+    let s = initial_state()
+    send(mut s, .HoverTip { text: "ProgressDeadlineExceeded", x: 1200.0f32, y: 300.0f32 })
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let tip = ui.key("root").child("hover_tip_layer").child("hover_tip")
+    let r = match w.rect_of(tip) { .Some(x) => x, .None => { assert false; return } }
+    assert r.x + r.w <= 1480.0f32 && r.x >= 8.0f32 && r.y >= 8.0f32
+    send(mut s, .HoverTip { text: "", x: 0.0f32, y: 0.0f32 })
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(tip) is .None
+}
+
+test "ui: hovering a truncated name cell shows the full name" {
+    let s = initial_state()
+    s.col_widths[0u64] = 0.06f32
+    let ix = demo_ix(s, "Deployment", "local-path-provisioner", "kube-system")
+    let full = s.resources[ix].name.clone()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let name_cell = ui.key("root").child("shell").child("main").child("browse").child("table_body").child("rows").child("resource").index(ix).child("content").child("c_name").child("t")
+    let r = match w.rect_of(name_cell) { .Some(x) => x, .None => { assert false; return } }
+    w.input_with(mut s, ui.Input.Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, test_on)
+    assert s.hover_tip_text == full
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("hover_tip_layer").child("hover_tip")) is .Some(_)
+}
+
+test "update check surfaces a newer release in the top-right button" {
+    let rec = new_update_rec()
+    provide { RecordingUpdateWorker(rec), std.sys.Clock.Fixed } {
+        let s = initial_state()
+        let cmds = ui.Cmds.new<Msg>()
+        check_for_updates(mut s, mut cmds)
+        assert s.update_checking && s.update_checked_once
+        assert recorded_updates(rec).checks == 1u64
+        set_update_outcome(rec, UpdateOutcome {
+            kind: 0u64
+            version: "v9.9.9"
+            url: "https://github.com/vblinden/plexus/releases/download/v9.9.9/Plexus.app.zip"
+            page_url: "https://github.com/vblinden/plexus/releases/tag/v9.9.9"
+        })
+        let poll_cmds = ui.Cmds.new<Msg>()
+        poll_update_worker(mut s, mut poll_cmds)
+        assert !s.update_checking
+        assert s.update_version == "9.9.9"
+        assert s.update_url.ends_with("Plexus.app.zip")
+        assert s.update_page_url.ends_with("v9.9.9")
+        assert s.notice is .Some(n) && n.text.contains("Update available")
+        let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let btn = ui.key("root").child("shell").child("main").child("topbar").child("right").child("update_button")
+        match w.rect_of(btn) {
+            .Some(r) => { assert r.x + r.w > 1400.0f32 }
+            .None => assert false
+        }
+        assert w.rect_of(btn.child("label")) is .Some(_)
+
+        // A release that is not newer clears the button.
+        set_update_outcome(rec, UpdateOutcome { kind: 0u64, version: "v0.2.0", url: "https://example.test/Plexus.app.zip" })
+        let check_cmds = ui.Cmds.new<Msg>()
+        check_for_updates(mut s, mut check_cmds)
+        let clear_cmds = ui.Cmds.new<Msg>()
+        poll_update_worker(mut s, mut clear_cmds)
+        assert s.update_version.is_empty() && s.update_url.is_empty() && s.update_page_url.is_empty()
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(btn) is .None
+
+        // A quiet failure records the error without inventing an update or a toast.
+        s.notice = .None
+        set_update_outcome(rec, UpdateOutcome { kind: 0u64, error: "Could not reach GitHub." })
+        let retry_cmds = ui.Cmds.new<Msg>()
+        check_for_updates(mut s, mut retry_cmds)
+        let fail_cmds = ui.Cmds.new<Msg>()
+        poll_update_worker(mut s, mut fail_cmds)
+        assert s.update_error == "Could not reach GitHub."
+        assert s.update_version.is_empty()
+        assert s.notice is .None
+    }
+    std.sync.Shared.release_mutex<UpdateRec>(move rec)
+}
+
+test "boot and periodic update checks start automatically and skip stale timers" {
+    let rec = new_update_rec()
+    provide { RecordingUpdateWorker(rec), std.sys.Clock.Fixed } {
+        let s = initial_state()
+        let boot_cmds = ui.Cmds.new<Msg>()
+        run_boot_update_check(mut s, mut boot_cmds)
+        assert s.update_checking && s.update_checked_once
+        assert recorded_updates(rec).checks == 1u64
+        let gen1 = s.update_timer_gen
+        assert gen1 > 0u64
+        // Finish the first check with a non-newer release.
+        set_update_outcome(rec, UpdateOutcome { kind: 0u64, version: "0.2.0", url: "" })
+        let poll_cmds = ui.Cmds.new<Msg>()
+        poll_update_worker(mut s, mut poll_cmds)
+        assert !s.update_checking
+        // A stale timer generation is ignored; the current generation checks again.
+        let stale_cmds = ui.Cmds.new<Msg>()
+        run_auto_update_check(gen1 + 7u64, mut s, mut stale_cmds)
+        assert recorded_updates(rec).checks == 1u64
+        let auto_cmds = ui.Cmds.new<Msg>()
+        run_auto_update_check(gen1, mut s, mut auto_cmds)
+        assert recorded_updates(rec).checks == 2u64
+        assert s.update_checking
+    }
+    std.sync.Shared.release_mutex<UpdateRec>(move rec)
+}
+
+test "top-right update install reports progress and result" {
+    let rec = new_update_rec()
+    provide { RecordingUpdateWorker(rec), std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-update-test")
+        let s = initial_state()
+        s.update_version = "9.9.9"
+        s.update_url = "https://github.com/vblinden/plexus/releases/download/v9.9.9/Plexus.app.zip"
+        let cmds = ui.Cmds.new<Msg>()
+        install_update(mut s, mut cmds)
+        assert s.update_installing
+        assert s.notice is .Some(n) && n.text.contains("Downloading update")
+        let r = recorded_updates(rec)
+        assert r.installs == 1u64
+        assert r.install_url == s.update_url
+        assert r.install_root == "/tmp/plexus-update-test/update"
+        let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let btn = ui.key("root").child("shell").child("main").child("topbar").child("right").child("update_button")
+        assert w.rect_of(btn) is .Some(_)
+
+        // Failure clears the installing state and surfaces the error.
+        set_update_outcome(rec, UpdateOutcome { kind: 1u64, error: "Update download failed. Check your connection and try again." })
+        let fail_cmds = ui.Cmds.new<Msg>()
+        poll_update_worker(mut s, mut fail_cmds)
+        assert !s.update_installing
+        assert s.update_error.contains("Update download failed")
+        assert s.notice is .Some(n) && n.text.contains("Update failed")
+
+        // Success moves to the restart notice; the app itself quits via Cmds.quit().
+        let retry_cmds = ui.Cmds.new<Msg>()
+        install_update(mut s, mut retry_cmds)
+        assert s.update_installing
+        set_update_outcome(rec, UpdateOutcome { kind: 1u64 })
+        let ok_cmds = ui.Cmds.new<Msg>()
+        poll_update_worker(mut s, mut ok_cmds)
+        assert !s.update_installing
+        assert s.update_error.is_empty()
+        assert s.notice is .Some(n) && n.text.contains("Installing update and restarting")
+    }
+    std.sync.Shared.release_mutex<UpdateRec>(move rec)
+}
+
+test "install without a release download shows a notice and does not queue a worker job" {
+    let rec = new_update_rec()
+    provide { RecordingUpdateWorker(rec), std.sys.Env.Test } {
+        let s = initial_state()
+        let cmds = ui.Cmds.new<Msg>()
+        install_update(mut s, mut cmds)
+        assert !s.update_installing
+        assert s.notice is .Some(n) && n.text.contains("No update download is available yet")
+        assert recorded_updates(rec).installs == 0u64
+    }
+    std.sync.Shared.release_mutex<UpdateRec>(move rec)
+}
+
+test "ui: update button stays top-right beside crowded detail controls" {
+    let s = initial_state()
+    s.update_version = "9.9.9"
+    s.update_url = "https://github.com/vblinden/plexus/releases/download/v9.9.9/Plexus.app.zip"
+    s.update_page_url = "https://github.com/vblinden/plexus/releases/tag/v9.9.9"
+    send(mut s, .OpenDetailTab { ix: demo_web_ix(s), tab: .Logs })
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let right = ui.key("root").child("shell").child("main").child("topbar").child("right")
+    let btn = right.child("update_button")
+    let copy = right.child("detail_copy")
+    match w.rect_of(btn) {
+        .Some(b) => {
+            assert b.x + b.w <= 1460.0f32
+            assert b.x + b.w > 1400.0f32
+            match w.rect_of(copy) {
+                .Some(c) => assert c.x + c.w <= b.x + 0.5f32
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+}

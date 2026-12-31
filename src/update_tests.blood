@@ -1,0 +1,86 @@
+/// Offline tests for GitHub release update checking, asset selection, and install guardrails.
+namespace plexus
+
+test "version comparison handles tags and numeric components" {
+    assert normalize_version(" v0.2.0 ") == "0.2.0"
+    assert normalize_version("1.0.0") == "1.0.0"
+    assert is_newer_version("v0.2.1", "0.2.0")
+    assert !is_newer_version("v0.2.0", "0.2.0")
+    assert is_newer_version("0.2.10", "v0.2.9")
+    assert !is_newer_version("0.2.9", "0.2.10")
+    assert is_newer_version("1.0.0", "0.9.99")
+    assert !is_newer_version("0.2.0", "0.2.0-beta")
+    let nums = version_numbers("v1.2.3-beta")
+    assert nums[0] == 1u64 && nums[1] == 2u64 && nums[2] == 3u64
+}
+
+test "update picker prefers the packaged Plexus.app.zip asset" {
+    let rel = UpdateRelease {
+        tag_name: "v0.3.0"
+        html_url: "https://github.com/vblinden/plexus/releases/tag/v0.3.0"
+        assets: [
+            UpdateAsset { name: "notes.txt", browser_download_url: "https://example.test/notes.txt" }
+            UpdateAsset { name: "other.zip", browser_download_url: "https://example.test/other.zip" }
+            UpdateAsset { name: "Plexus.app.zip", browser_download_url: "https://example.test/Plexus.app.zip" }
+        ]
+    }
+    assert pick_update_asset_named(rel, UPDATE_ASSET_MACOS) == "https://example.test/Plexus.app.zip"
+    assert pick_update_asset(rel) == "https://example.test/Plexus.app.zip"
+    let fallback = UpdateRelease {
+        assets: [UpdateAsset { name: "Plexus-macos.zip", browser_download_url: "https://example.test/fallback.zip" }]
+    }
+    assert pick_update_asset(fallback) == "https://example.test/fallback.zip"
+    let no_archive = UpdateRelease {
+        assets: [UpdateAsset { name: "notes.txt", browser_download_url: "https://example.test/notes.txt" }]
+    }
+    assert pick_update_asset(no_archive).is_empty()
+}
+
+test "update bundle path recognizes packaged app executables" {
+    let p = update_bundle_path("/Applications/Plexus.app/Contents/MacOS/plexus")
+    assert p is .Some(b) && b == "/Applications/Plexus.app"
+    assert update_bundle_path("/tmp/blood-build/plexus") is .None
+}
+
+test "missing release reports a friendly state instead of raw 404" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/vblinden/plexus/releases/latest", 404u16, r#"{"message":"Not Found"}"#)
+        match fetch_latest_release() {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "No GitHub release has been published yet.",
+        }
+    }
+}
+
+test "GitHub latest release fetches the tag and Plexus.app.zip asset" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/vblinden/plexus/releases/latest", 200u16, r#"{"tag_name":"v0.3.0","html_url":"https://github.com/vblinden/plexus/releases/tag/v0.3.0","assets":[{"name":"Plexus.app.zip","browser_download_url":"https://github.com/vblinden/plexus/releases/download/v0.3.0/Plexus.app.zip"},{"name":"Plexus.dmg","browser_download_url":"https://github.com/vblinden/plexus/releases/download/v0.3.0/Plexus.dmg"}]}"#)
+        let res = fetch_latest_release()
+        match res {
+            .Ok(rel) => {
+                assert rel.tag_name == "v0.3.0"
+                assert rel.html_url == "https://github.com/vblinden/plexus/releases/tag/v0.3.0"
+                assert pick_update_asset(rel) == "https://github.com/vblinden/plexus/releases/download/v0.3.0/Plexus.app.zip"
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "install refuses empty urls and unpackaged executables" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        match run_update_install_in("", "/tmp/plexus-update") {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "No update download URL.",
+        }
+        let expected = if std.os.target_os() == 0u8 || std.os.target_os() == 2u8 {
+            "Plexus updates are available for macOS only."
+        } else {
+            "Updates can only be installed from the packaged Plexus.app."
+        }
+        match run_update_install_in("https://example.test/Plexus.app.zip", "/tmp/plexus-update") {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == expected,
+        }
+    }
+}

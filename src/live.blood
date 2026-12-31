@@ -1,0 +1,3171 @@
+/// Live cluster adapter for Plexus: kubeconfig discovery, kubectl-backed
+/// inventory/metrics snapshots, actions, and persisted connection settings.
+namespace plexus
+
+pub struct KubeContext {
+    pub name: str
+    pub cluster: str
+    pub server: str
+    pub ns: str
+}
+
+pub struct KubeconfigInfo {
+    pub contexts: Vec<KubeContext>
+    pub current: str
+}
+
+pub struct NodeSummary {
+    pub total: u64
+    pub ready: u64
+    pub alloc_cpu_m: f32
+    pub alloc_mem_mi: f32
+    pub alloc_pods: u64
+}
+
+pub struct PodMetric {
+    pub name: str
+    pub ns: str
+    pub cpu_m: f32
+    pub mem_mi: f32
+}
+
+pub struct LiveSummary {
+    pub cpu_frac: f32
+    pub mem_frac: f32
+    pub cpu_m: f32
+    pub mem_mi: f32
+    pub cpu_cap_m: f32
+    pub mem_cap_mi: f32
+    pub pods_used: u64
+    pub pods_cap: u64
+    pub nodes_ready: u64
+    pub nodes_total: u64
+    pub metrics_ok: bool
+    pub version: str
+}
+
+pub struct LiveSnapshot {
+    pub namespaces: Vec<str>
+    pub resources: Vec<Resource>
+    pub summary: LiveSummary
+    pub ns_cpu_m: Vec<f32>
+    pub ns_mem_mi: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct PersistedSettings {
+    pub kubeconfig: str = ""
+    pub context: str = ""
+    pub zoom_milli: u64 = 1000u64
+    pub window_w: f32 = 1480.0
+    pub window_h: f32 = 1000.0
+    pub col_widths: Vec<f32> = []
+}
+
+// ---------------------------------------------------------------------------
+// Process execution
+
+fn exit_ok(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+fn clip_error_len(text: str) -> str {
+    if text.len() <= 280u64 {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(278u64)
+    "${text[0..cut]}…"
+}
+
+fn quoted_err_from(flat: str) -> str {
+    let needle = "err=\""
+    let start = flat.find(needle) catch { NotFound {} => return "" }
+    let from = start + needle.len()
+    let i = from
+    while i < flat.len() {
+        let b = flat.byte(i)
+        if b == 92u8 && i + 1u64 < flat.len() {
+            i += 2u64
+            continue
+        }
+        if b == 34u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i <= from {
+        return ""
+    }
+    let part = "${flat[from..i]}"
+    part.replace("\\\"", "\"")
+}
+
+/// Turns noisy kubectl/glog output into one concise user-facing sentence fragment.
+fn clip_error(text: str) -> str {
+    let trimmed = text.trim()
+    let lines = trimmed.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.starts_with("Unable to connect to the server:")
+            || l.starts_with("The connection to the server")
+            || l.starts_with("error:")
+            || l.starts_with("Error from server")
+        {
+            return clip_error_len(l)
+        }
+    }
+    let flat = trimmed.replace("\n", " · ")
+    let q = quoted_err_from(flat)
+    if !q.is_empty() {
+        return clip_error_len(q)
+    }
+    clip_error_len(flat)
+}
+
+pub fn kubectl_program() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PLEXUS_KUBECTL") is .Some(p) {
+        return p
+    }
+    "kubectl"
+}
+
+/// Runs `kubectl --kubeconfig <kubeconfig> [--context <ctx>] <args>` and
+/// returns stdout on a zero exit status, or a short user-facing error.
+pub fn run_kubectl(program: str, kubeconfig: str, ctx: str, args: Vec<str>, timeout_ns: u64) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--kubeconfig")
+    std.sys.arg(mut cmd, kubeconfig)
+    if !ctx.is_empty() {
+        std.sys.arg(mut cmd, "--context")
+        std.sys.arg(mut cmd, ctx)
+    }
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .Err("Could not run ${program}. Is kubectl installed? You can also set PLEXUS_KUBECTL.")
+    }
+    if exit_ok(out) {
+        return .Ok(out.stdout.clone())
+    }
+    if out.timed_out {
+        let secs = std.num.max(timeout_ns / 1_000_000_000u64, 1u64)
+        return .Err("kubectl timed out after ${secs}s.")
+    }
+    let detail = if !out.stderr.trim().is_empty() {
+        out.stderr.trim()
+    } else if !out.stdout.trim().is_empty() {
+        out.stdout.trim()
+    } else {
+        "kubectl exited with an error."
+    }
+    .Err(clip_error(detail))
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking kubectl jobs
+
+pub struct LiveJobPaths {
+    pub out: str
+    pub err: str
+    pub out2: str
+    pub err2: str
+    pub status: str
+}
+
+pub struct LiveJobResult {
+    pub code1: u64
+    pub code2: u64
+    pub out: str
+    pub err: str
+    pub out2: str
+    pub err2: str
+}
+
+pub fn live_jobs_dir() -> str needs { std.sys.Env } {
+    let settings = settings_file_path()
+    let base = std.path.parent(settings) catch { std.NotFound { .. } => ".plexus" }
+    "${base}/jobs"
+}
+
+pub fn live_job_paths(id: u64) -> LiveJobPaths needs { std.sys.Env } {
+    let base = "${live_jobs_dir()}/${id}"
+    LiveJobPaths {
+        out: "${base}.out"
+        err: "${base}.err"
+        out2: "${base}.out2"
+        err2: "${base}.err2"
+        status: "${base}.status"
+    }
+}
+
+fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        return ""
+    }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return ""
+    }
+}
+
+pub fn remove_live_job(id: u64) needs { std.sys.Fs, std.sys.Env } {
+    let p = live_job_paths(id)
+    let tmp = "${p.status}.tmp"
+    let files: [str; 6] = [p.out, p.err, p.out2, p.err2, p.status, tmp]
+    let i = 0u64
+    while i < files.len() {
+        let _ = try { std.sys.Fs.remove(files[i])?; true } catch { std.sys.IoError { .. } => false }
+        i += 1u64
+    }
+}
+
+fn shell_kubectl_command_timeout(program: str, kubeconfig: str, ctx: str, args: Vec<str>, timeout: str) -> str {
+    let out = shell_quote(program)
+    out.push(" --kubeconfig ${shell_quote(kubeconfig)}")
+    if !ctx.is_empty() {
+        out.push(" --context ${shell_quote(ctx)}")
+    }
+    for i in 0..args.len() {
+        out.push(" ${shell_quote(args[i])}")
+    }
+    out.push(" --request-timeout=${timeout}")
+    out
+}
+
+fn shell_kubectl_command(program: str, kubeconfig: str, ctx: str, args: Vec<str>) -> str {
+    shell_kubectl_command_timeout(program, kubeconfig, ctx, args, "20s")
+}
+
+/// Builds the shell script that runs one kubectl command (and an optional dependent
+/// second command), writing stdout/stderr and an atomic `exit1 exit2` status file.
+pub fn live_job_script(
+    program: str,
+    kubeconfig: str,
+    ctx: str,
+    id: u64,
+    primary: Vec<str>,
+    secondary: Vec<str>,
+) -> str needs { std.sys.Env } {
+    let p = live_job_paths(id)
+    let cmd1 = shell_kubectl_command(program, kubeconfig, ctx, primary)
+    let script = "if ${cmd1} > ${shell_quote(p.out)} 2> ${shell_quote(p.err)}\nthen\n  s1=0\nelse\n  s1=$$?\nfi\ns2=0\n"
+    if secondary.len() > 0u64 {
+        let cmd2 = shell_kubectl_command(program, kubeconfig, ctx, secondary)
+        script.push("if [ \"$$s1\" = 0 ]; then\n")
+        script.push("  if ${cmd2} > ${shell_quote(p.out2)} 2> ${shell_quote(p.err2)}\n  then\n    s2=0\n  else\n    s2=$$?\n  fi\n")
+        script.push("fi\n")
+    }
+    let tmp = "${p.status}.tmp"
+    script.push("printf '%s %s' \"$$s1\" \"$$s2\" > ${shell_quote(tmp)} && mv ${shell_quote(tmp)} ${shell_quote(p.status)}\n")
+    script
+}
+
+pub fn spawn_live_job(
+    program: str,
+    kubeconfig: str,
+    ctx: str,
+    id: u64,
+    primary: Vec<str>,
+    secondary: Vec<str>,
+) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.make_dir_all(live_jobs_dir()) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't create the kubectl jobs folder.")
+    }
+    remove_live_job(id)
+    let script = live_job_script(program, kubeconfig, ctx, id, primary, secondary)
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: false
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't start kubectl.")
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => .Ok(()),
+        .Err(failed) => {
+            let f = failed
+            let c = f.child
+            std.sys.IoChild.abort(move c)
+            .Err("Couldn't start kubectl.")
+        }
+    }
+}
+
+pub fn live_job_ready(id: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = live_job_paths(id)
+    std.sys.Fs.exists(p.status) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn read_live_job(id: u64) -> Option<LiveJobResult> needs { std.sys.Fs, std.sys.Env } {
+    if !live_job_ready(id) {
+        return .None
+    }
+    let p = live_job_paths(id)
+    let status_text = read_text_or_empty(p.status)
+    let parts = std.text.split_whitespace(status_text)
+    let mut_code1 = 1u64
+    let mut_code2 = 0u64
+    if parts.len() > 0u64 {
+        mut_code1 = std.text.parse_u64(parts[0u64].clone()) catch {
+            std.Malformed { .. } => 1u64,
+            std.Overflow { .. } => 1u64,
+        }
+    }
+    if parts.len() > 1u64 {
+        mut_code2 = std.text.parse_u64(parts[1u64].clone()) catch {
+            std.Malformed { .. } => 1u64,
+            std.Overflow { .. } => 1u64,
+        }
+    }
+    .Some(LiveJobResult {
+        code1: mut_code1
+        code2: mut_code2
+        out: read_text_or_empty(p.out)
+        err: read_text_or_empty(p.err)
+        out2: read_text_or_empty(p.out2)
+        err2: read_text_or_empty(p.err2)
+    })
+}
+
+pub fn live_job_error(program: str, code: u64, stderr: str, stdout: str) -> str {
+    if code == 127u64 {
+        return "Could not run ${program}. Is kubectl installed? You can also set PLEXUS_KUBECTL."
+    }
+    if code == 124u64 || code == 137u64 {
+        return "kubectl timed out after 20s."
+    }
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim()
+    } else {
+        "kubectl exited with an error."
+    }
+    clip_error(detail)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming `kubectl logs -f` jobs
+
+pub struct LogStreamPaths {
+    pub out: str
+    pub err: str
+    pub status: str
+}
+
+pub struct LogStreamExit {
+    pub code: u64
+    pub err: str
+}
+
+pub fn log_stream_paths(id: u64) -> LogStreamPaths needs { std.sys.Env } {
+    let base = "${live_jobs_dir()}/${id}.stream"
+    LogStreamPaths {
+        out: "${base}.out"
+        err: "${base}.err"
+        status: "${base}.status"
+    }
+}
+
+pub fn remove_log_stream_files(id: u64) needs { std.sys.Fs, std.sys.Env } {
+    let p = log_stream_paths(id)
+    let tmp = "${p.status}.tmp"
+    let files: [str; 4] = [p.out, p.err, p.status, tmp]
+    let i = 0u64
+    while i < files.len() {
+        let _ = try { std.sys.Fs.remove(files[i])?; true } catch { std.sys.IoError { .. } => false }
+        i += 1u64
+    }
+}
+
+fn shell_kubectl_command_stream(program: str, kubeconfig: str, ctx: str, args: Vec<str>) -> str {
+    let out = shell_quote(program)
+    out.push(" --kubeconfig ${shell_quote(kubeconfig)}")
+    if !ctx.is_empty() {
+        out.push(" --context ${shell_quote(ctx)}")
+    }
+    for i in 0..args.len() {
+        out.push(" ${shell_quote(args[i])}")
+    }
+    out
+}
+
+pub fn log_stream_script(program: str, kubeconfig: str, ctx: str, id: u64, args: Vec<str>) -> str needs { std.sys.Env } {
+    let p = log_stream_paths(id)
+    let cmd = shell_kubectl_command_stream(program, kubeconfig, ctx, args)
+    let script = "${cmd} > ${shell_quote(p.out)} 2> ${shell_quote(p.err)}\n"
+    script.push("code=$$?\n")
+    let tmp = "${p.status}.tmp"
+    script.push("printf '%s' \"$$code\" > ${shell_quote(tmp)} && mv ${shell_quote(tmp)} ${shell_quote(p.status)}\n")
+    script
+}
+
+fn spawn_detached_group_shell(script: str) -> Result<u32, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't start kubectl.")
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Ok(pid),
+        .Err(failed) => {
+            let f = failed
+            let c = f.child
+            std.sys.IoChild.abort(move c)
+            .Err("Couldn't start kubectl.")
+        }
+    }
+}
+
+pub fn spawn_log_stream(program: str, kubeconfig: str, ctx: str, id: u64, args: Vec<str>) -> Result<u32, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.make_dir_all(live_jobs_dir()) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't create the kubectl jobs folder.")
+    }
+    remove_log_stream_files(id)
+    spawn_detached_group_shell(log_stream_script(program, kubeconfig, ctx, id, args))
+}
+
+pub fn log_stream_ready(id: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = log_stream_paths(id)
+    std.sys.Fs.exists(p.status) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn stop_log_stream(id: u64, pid: u32) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let p = log_stream_paths(id)
+    let finished = std.sys.Fs.exists(p.status) catch { std.sys.IoError { .. } => false }
+    if !finished && pid > 0u32 {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "kill -TERM -${pid} 2>/dev/null || true; /usr/bin/pkill -TERM -P ${pid} 2>/dev/null || true; kill -TERM ${pid} 2>/dev/null || true")
+        std.sys.timeout(mut cmd, 1_000_000_000u64)
+        let _ = try { std.sys.Process.run_status(cmd)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    remove_log_stream_files(id)
+}
+
+pub fn read_log_stream_exit(id: u64) -> Option<LogStreamExit> needs { std.sys.Fs, std.sys.Env } {
+    if !log_stream_ready(id) {
+        return .None
+    }
+    let p = log_stream_paths(id)
+    let text = read_text_or_empty(p.status).trim().clone()
+    let code = std.text.parse_u64(text) catch {
+        std.Malformed { .. } => 1u64,
+        std.Overflow { .. } => 1u64,
+    }
+    .Some(LogStreamExit { code, err: read_text_or_empty(p.err) })
+}
+
+pub fn log_stream_error(program: str, code: u64, stderr: str) -> str {
+    if code == 127u64 {
+        return "Could not run ${program}. Is kubectl installed? You can also set PLEXUS_KUBECTL."
+    }
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        "kubectl logs exited with an error."
+    }
+    clip_error(detail)
+}
+
+/// Reads newly appended complete lines from a log stream's stdout file starting at `offset`.
+/// Returns the parsed lines and the byte offset through the last complete newline.
+pub fn read_log_stream_delta(id: u64, offset: u64) -> (Vec<str>, u64) needs { std.sys.Fs, std.sys.Env } {
+    let p = log_stream_paths(id)
+    let size = std.sys.Fs.stat(p.out) catch { std.sys.IoError { .. } => return (Vec.new(), offset) }
+    if size.len <= offset {
+        return (Vec.new(), offset)
+    }
+    let available = size.len - offset
+    let want = std.num.min(available, 4_194_304u64)
+    let fd = std.sys.Fs.open(p.out, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return (Vec.new(), offset) }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let got = std.sys.Fs.read_at(fd, offset, want, mut buf) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return (Vec.new(), offset)
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if got == 0u64 {
+        return (Vec.new(), offset)
+    }
+    let raw = std.text.from_utf8_lossy(buf.view_of()[0u64..got])
+    let end_opt: Option<u64> = try { .Some(std.text.rfind(raw, "\n")?) } catch { std.NotFound { .. } => .None }
+    let end = match end_opt {
+        .Some(x) => x,
+        .None => {
+            if want >= available {
+                return (Vec.new(), offset)
+            }
+            return (parse_log_lines(raw), offset + got)
+        }
+    }
+    let complete = raw[0u64..end + 1u64].clone()
+    (parse_log_lines(complete), offset + end + 1u64)
+}
+
+/// Finds how many leading lines of a reconnect's tail dump overlap the existing log buffer.
+/// Returns `(waiting, drop)`: while `waiting`, the partial dump is entirely an overlapping suffix
+/// of the existing logs; otherwise `drop` leading incoming lines duplicate the existing tail.
+pub fn log_stream_overlap(existing: Vec<str>, incoming: Vec<str>) -> (bool, u64) {
+    if incoming.is_empty() {
+        return (true, 0u64)
+    }
+    let first = incoming[0u64].clone()
+    let best = 0u64
+    let j = 0u64
+    while j < existing.len() {
+        if existing[j] == first {
+            let maxn = std.num.min(incoming.len(), existing.len() - j)
+            let k = 1u64
+            while k < maxn && existing[j + k] == incoming[k] {
+                k += 1u64
+            }
+            if k > best {
+                best = k
+            }
+            if best == incoming.len() {
+                return (true, 0u64)
+            }
+        }
+        j += 1u64
+    }
+    (false, best)
+}
+
+pub struct SnapshotJobPaths {
+    pub work: str
+    pub work_err: str
+    pub work2: str
+    pub work2_err: str
+    pub meta: str
+    pub meta_err: str
+    pub ns: str
+    pub ns_err: str
+    pub nodes: str
+    pub nodes_err: str
+    pub metrics: str
+    pub metrics_err: str
+    pub version: str
+    pub version_err: str
+    pub secrets: str
+    pub secrets_err: str
+    pub status: str
+}
+
+pub fn snapshot_job_paths(id: u64) -> SnapshotJobPaths needs { std.sys.Env } {
+    let base = "${live_jobs_dir()}/${id}.snap"
+    SnapshotJobPaths {
+        work: "${base}.work"
+        work_err: "${base}.work.err"
+        work2: "${base}.work2"
+        work2_err: "${base}.work2.err"
+        meta: "${base}.meta"
+        meta_err: "${base}.meta.err"
+        ns: "${base}.ns"
+        ns_err: "${base}.ns.err"
+        nodes: "${base}.nodes"
+        nodes_err: "${base}.nodes.err"
+        metrics: "${base}.metrics"
+        metrics_err: "${base}.metrics.err"
+        version: "${base}.version"
+        version_err: "${base}.version.err"
+        secrets: "${base}.secrets"
+        secrets_err: "${base}.secrets.err"
+        status: "${base}.status"
+    }
+}
+
+pub fn snapshot_job_ready(id: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = snapshot_job_paths(id)
+    std.sys.Fs.exists(p.status) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn remove_snapshot_job(id: u64) needs { std.sys.Fs, std.sys.Env } {
+    let p = snapshot_job_paths(id)
+    let tmp = "${p.status}.tmp"
+    let files: [str; 18] = [
+        p.work, p.work_err, p.work2, p.work2_err,
+        p.meta, p.meta_err, p.ns, p.ns_err, p.nodes, p.nodes_err,
+        p.metrics, p.metrics_err, p.version, p.version_err,
+        p.secrets, p.secrets_err, p.status, tmp
+    ]
+    let i = 0u64
+    while i < files.len() {
+        let _ = try { std.sys.Fs.remove(files[i])?; true } catch { std.sys.IoError { .. } => false }
+        i += 1u64
+    }
+}
+
+fn spawn_detached_shell(script: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: false
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't start kubectl.")
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => .Ok(()),
+        .Err(failed) => {
+            let f = failed
+            let c = f.child
+            std.sys.IoChild.abort(move c)
+            .Err("Couldn't start kubectl.")
+        }
+    }
+}
+
+pub fn spawn_snapshot_job(program: str, kubeconfig: str, ctx: str, id: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    spawn_snapshot_job_timeout(program, kubeconfig, ctx, id, "20s")
+}
+
+pub fn spawn_snapshot_job_timeout(program: str, kubeconfig: str, ctx: str, id: u64, timeout: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.make_dir_all(live_jobs_dir()) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't create the kubectl jobs folder.")
+    }
+    remove_snapshot_job(id)
+    let p = snapshot_job_paths(id)
+    let meta_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, ["get", "nodes,namespaces", "-o", "json"], timeout)
+    let ns_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, ["get", "namespaces", "-o", "json"], timeout)
+    let nodes_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, ["get", "nodes", "-o", "json"], timeout)
+    let work_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, workload_args(true), timeout)
+    let work2_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, workload_args(false), timeout)
+    let metrics_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, ["get", "--raw", "/apis/metrics.k8s.io/v1beta1/pods"], timeout)
+    let version_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, ["get", "--raw", "/version"], timeout)
+    let secrets_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, secrets_metadata_args(), timeout)
+    let script = ""
+    script.push("${secrets_cmd} > ${shell_quote(p.secrets)} 2> ${shell_quote(p.secrets_err)} &\n")
+    script.push("secpid=$$!\n")
+    script.push("if ${meta_cmd} > ${shell_quote(p.meta)} 2> ${shell_quote(p.meta_err)}\nthen\n  sm=0\nelse\n  sm=$$?\nfi\n")
+    script.push("if [ \"$$sm\" = 0 ]; then\n  sn=0\n  snd=0\nelse\n")
+    script.push("  if ${ns_cmd} > ${shell_quote(p.ns)} 2> ${shell_quote(p.ns_err)}\n  then\n    sn=0\n  else\n    sn=$$?\n  fi\n")
+    script.push("  if ${nodes_cmd} > ${shell_quote(p.nodes)} 2> ${shell_quote(p.nodes_err)}\n  then\n    snd=0\n  else\n    snd=$$?\n  fi\n")
+    script.push("fi\n")
+    script.push("if ${work_cmd} > ${shell_quote(p.work)} 2> ${shell_quote(p.work_err)}\nthen\n  sw=0\nelse\n  sw=$$?\nfi\n")
+    script.push("sw2=0\nif [ \"$$sw\" != 0 ]; then\n")
+    script.push("  if ${work2_cmd} > ${shell_quote(p.work2)} 2> ${shell_quote(p.work2_err)}\n  then\n    sw2=0\n  else\n    sw2=$$?\n  fi\n")
+    script.push("fi\n")
+    script.push("smx=1\nsv=1\nif [ \"$$sw\" = 0 ] || [ \"$$sw2\" = 0 ]; then\n")
+    script.push("  if ${metrics_cmd} > ${shell_quote(p.metrics)} 2> ${shell_quote(p.metrics_err)}\n  then\n    smx=0\n  fi\n")
+    script.push("  if ${version_cmd} > ${shell_quote(p.version)} 2> ${shell_quote(p.version_err)}\n  then\n    sv=0\n  fi\n")
+    script.push("fi\n")
+    script.push("wait $$secpid\nssec=$$?\n")
+    let tmp = "${p.status}.tmp"
+    script.push("printf '%s %s %s %s %s %s %s %s' \"$$sm\" \"$$sn\" \"$$snd\" \"$$sw\" \"$$sw2\" \"$$smx\" \"$$sv\" \"$$ssec\" > ${shell_quote(tmp)} && mv ${shell_quote(tmp)} ${shell_quote(p.status)}\n")
+    spawn_detached_shell(script)
+}
+
+fn parse_job_code(parts: Vec<str>, i: u64, fallback: u64) -> u64 {
+    if i >= parts.len() { return fallback }
+    std.text.parse_u64(parts[i].clone()) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback
+    }
+}
+
+pub fn finish_snapshot_job(id: u64, now_ns: i64, program: str) -> Result<LiveSnapshot, str> needs { std.sys.Fs, std.sys.Env } {
+    let p = snapshot_job_paths(id)
+    let parts = std.text.split_whitespace(read_text_or_empty(p.status))
+    let sm = parse_job_code(parts.clone(), 0u64, 1u64)
+    let sn = parse_job_code(parts.clone(), 1u64, 1u64)
+    let snd = parse_job_code(parts.clone(), 2u64, 1u64)
+    let sw = parse_job_code(parts.clone(), 3u64, 1u64)
+    let sw2 = parse_job_code(parts.clone(), 4u64, 1u64)
+    let smx = parse_job_code(parts.clone(), 5u64, 1u64)
+    let sv = parse_job_code(parts.clone(), 6u64, 1u64)
+    let ssec = parse_job_code(parts.clone(), 7u64, 1u64)
+    let work_json = if sw == 0u64 {
+        read_text_or_empty(p.work)
+    } else if sw2 == 0u64 {
+        read_text_or_empty(p.work2)
+    } else {
+        let err = live_job_error(program, sw, read_text_or_empty(p.work_err), read_text_or_empty(p.work))
+        return .Err(err)
+    }
+    let resources = parse_workloads(work_json, now_ns)?
+    if ssec == 0u64 {
+        append_secret_rows(mut resources, read_text_or_empty(p.secrets), now_ns)
+    }
+    let namespaces: Vec<str> = []
+    let empty_nodes = NodeSummary { total: 0u64, ready: 0u64, alloc_cpu_m: 0.0, alloc_mem_mi: 0.0, alloc_pods: 0u64 }
+    let nodes = empty_nodes
+    if sm == 0u64 {
+        let meta = read_text_or_empty(p.meta)
+        namespaces = parse_namespaces(meta.clone())
+        nodes = parse_nodes(meta)
+    } else {
+        if sn == 0u64 { namespaces = parse_namespaces(read_text_or_empty(p.ns)) }
+        if snd == 0u64 { nodes = parse_nodes(read_text_or_empty(p.nodes)) }
+    }
+    let metrics_ok = smx == 0u64
+    let metrics = if metrics_ok { parse_pod_metrics(read_text_or_empty(p.metrics)) } else { Vec.new() }
+    let version = if sv == 0u64 { version_from_json(read_text_or_empty(p.version)) } else { "" }
+    .Ok(assemble_snapshot(move resources, namespaces, nodes, metrics, metrics_ok, version))
+}
+
+pub fn parse_log_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let raw_lines = text.lines()
+    for i in 0..raw_lines.len() {
+        let l = raw_lines[i]
+        if !l.trim().is_empty() {
+            lines.push(l.clone())
+        }
+    }
+    lines
+}
+
+pub fn logs_job_args(
+    kind: str,
+    name: str,
+    ns: str,
+    selector: Vec<(str, str)>,
+    pod: str,
+    tail: u64,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    if !pod.is_empty() {
+        args.push("logs")
+        args.push("pod/${pod}".clone())
+        args.push("-n")
+        args.push(ns.clone())
+    } else if kind == "Pod" {
+        args.push("logs")
+        args.push("pod/${name}".clone())
+        args.push("-n")
+        args.push(ns.clone())
+    } else if !selector.is_empty() && (kind == "Deployment" || kind == "StatefulSet" || kind == "DaemonSet" || kind == "Job") {
+        args.push("logs")
+        args.push("-n")
+        args.push(ns.clone())
+        args.push("-l")
+        args.push(label_selector_string(selector))
+        args.push("--max-log-requests=50")
+    } else {
+        args.push("logs")
+        args.push("${resource_arg(kind)}/${name}".clone())
+        args.push("-n")
+        args.push(ns.clone())
+    }
+    args.push("--all-containers=true")
+    args.push("--prefix=true")
+    args.push("--tail=${tail}".clone())
+    args
+}
+
+pub fn logs_stream_args(
+    kind: str,
+    name: str,
+    ns: str,
+    selector: Vec<(str, str)>,
+    pod: str,
+    tail: u64,
+) -> Vec<str> {
+    let args = logs_job_args(kind, name, ns, selector, pod, tail)
+    args.push("--follow=true")
+    args
+}
+
+// ---------------------------------------------------------------------------
+// Kubeconfig context discovery
+
+fn j_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str() ?? ""
+    }
+    ""
+}
+
+fn j_u64(v: view std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        return x.as_u64() ?? 0u64
+    }
+    0u64
+}
+
+fn j_u64_or(v: view std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) {
+            return n
+        }
+    }
+    fallback
+}
+
+fn value_str(v: view std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+fn value_u64(v: view std.json.Value) -> u64 {
+    v.as_u64() ?? 0u64
+}
+
+fn value_bool(v: view std.json.Value) -> bool {
+    v.as_bool() ?? false
+}
+
+fn value_f64(v: view std.json.Value) -> f64 {
+    v.as_f64() ?? 0.0
+}
+
+fn cluster_server_in(root: view std.json.Value, cluster_name: str) -> str {
+    if root.get_view("clusters") is .Some(clusters) {
+        let i = 0u64
+        while i < clusters.len() {
+            if clusters.at_view(i) is .Some(cl) {
+                if j_str(cl, "name") == cluster_name && cl.get_view("cluster") is .Some(body) {
+                    return j_str(body, "server")
+                }
+            }
+            i += 1u64
+        }
+    }
+    ""
+}
+
+pub fn parse_kubeconfig_json(text: str) -> Result<KubeconfigInfo, str> {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err("kubectl returned an unreadable kubeconfig.")
+    }
+    let current = j_str(root, "current-context")
+    let contexts: Vec<KubeContext> = []
+    if root.get_view("contexts") is .Some(items) {
+        let i = 0u64
+        while i < items.len() {
+            if items.at_view(i) is .Some(it) {
+                let name = j_str(it, "name")
+                if !name.is_empty() {
+                    let cluster = if it.get_view("context") is .Some(body) { j_str(body, "cluster") } else { "" }
+                    let ns = if it.get_view("context") is .Some(body) {
+                        let n = j_str(body, "namespace")
+                        if n.is_empty() { "default" } else { n }
+                    } else {
+                        "default"
+                    }
+                    let server = cluster_server_in(root, cluster)
+                    contexts.push(KubeContext { name, cluster, server, ns })
+                }
+            }
+            i += 1u64
+        }
+    }
+    if contexts.is_empty() {
+        return .Err("No contexts were found in this kubeconfig.")
+    }
+    .Ok(KubeconfigInfo { contexts, current })
+}
+
+pub fn load_kubeconfig(program: str, path: str) -> Result<KubeconfigInfo, str> needs { std.sys.Fs, std.sys.Process } {
+    if path.trim().is_empty() {
+        return .Err("Choose a kubeconfig file to continue.")
+    }
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        return .Err("Kubeconfig not found at ${path}.")
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("Can't read the kubeconfig at ${path}."),
+        std.Malformed { .. } => return .Err("The kubeconfig at ${path} is not valid UTF-8 text.")
+    }
+    if text.trim().is_empty() {
+        return .Err("The kubeconfig at ${path} is empty.")
+    }
+    let args: Vec<str> = ["config", "view", "-o", "json"]
+    let raw = run_kubectl(program, path, "", args, 15_000_000_000u64)?
+    parse_kubeconfig_json(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Kubernetes quantity, age, and status parsing
+
+fn split_quantity(text: str) -> (str, str) {
+    let s = text.trim()
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !alpha {
+            break
+        }
+        end -= 1u64
+    }
+    ("${s[0..end]}", "${s[end..]}")
+}
+
+fn parse_number(text: str) -> f64 {
+    if text.is_empty() {
+        return 0.0
+    }
+    std.num.parse_f64(text) catch { Malformed { .. } => 0.0 }
+}
+
+/// Kubernetes CPU quantity (for example `250m`, `100000000n`, `1.5`) to millicores.
+pub fn parse_cpu_millis(text: str) -> f32 {
+    let (num_text, suffix) = split_quantity(text)
+    let num = parse_number(num_text)
+    let millis: f64 = if suffix == "n" {
+        num / 1_000_000.0
+    } else if suffix == "u" {
+        num / 1_000.0
+    } else if suffix == "m" {
+        num
+    } else if suffix == "" {
+        num * 1_000.0
+    } else {
+        num * 1_000.0
+    }
+    millis.to_f32()
+}
+
+/// Kubernetes memory quantity (for example `512Mi`, `1Gi`, `129e6`) to MiB.
+pub fn parse_mem_mib(text: str) -> f32 {
+    let (num_text, suffix) = split_quantity(text)
+    let num = parse_number(num_text)
+    let mib: f64 = if suffix == "Ki" {
+        num / 1_024.0
+    } else if suffix == "Mi" {
+        num
+    } else if suffix == "Gi" {
+        num * 1_024.0
+    } else if suffix == "Ti" {
+        num * 1_048_576.0
+    } else if suffix == "K" || suffix == "k" {
+        num * 1_000.0 / 1_048_576.0
+    } else if suffix == "M" {
+        num * 1_000_000.0 / 1_048_576.0
+    } else if suffix == "G" {
+        num * 1_000_000_000.0 / 1_048_576.0
+    } else if suffix == "T" {
+        num * 1_000_000_000_000.0 / 1_048_576.0
+    } else {
+        num / 1_048_576.0
+    }
+    mib.to_f32()
+}
+
+fn two_digits(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+fn fixed2(value: f32) -> (u64, u64) {
+    let scaled = (std.num.max(value, 0.0) * 100.0 + 0.5).to_u64()
+    (scaled / 100u64, scaled % 100u64)
+}
+
+pub fn format_cpu_millis(millis: f32) -> str {
+    if millis >= 1_000.0 {
+        let (cores, frac) = fixed2(millis / 1_000.0)
+        return "${cores}.${two_digits(frac)}"
+    }
+    let (whole, frac) = fixed2(millis)
+    "${whole}.${two_digits(frac)}m"
+}
+
+pub fn format_mem_mib(mib: f32) -> str {
+    if mib >= 1_024.0 {
+        let (gib, frac) = fixed2(mib / 1_024.0)
+        return "${gib}.${two_digits(frac)}Gi"
+    }
+    let (whole, frac) = fixed2(mib)
+    "${whole}.${two_digits(frac)}Mi"
+}
+
+pub fn human_age(created: str, now_ns: i64) -> str {
+    if created.is_empty() {
+        return "—"
+    }
+    let stamp = std.time.parse_rfc3339(created) catch { std.Malformed { .. } => return "—" }
+    let diff = now_ns - stamp.ns
+    if diff <= 0i64 {
+        return "0s"
+    }
+    let secs = (diff / 1_000_000_000i64).to_u64()
+    if secs < 60u64 {
+        return "${secs}s"
+    }
+    let mins = secs / 60u64
+    if mins < 60u64 {
+        return "${mins}m"
+    }
+    let hours = mins / 60u64
+    if hours < 24u64 {
+        return "${hours}h"
+    }
+    let days = hours / 24u64
+    if days < 365u64 {
+        return "${days}d"
+    }
+    "${days / 365u64}y"
+}
+
+fn is_waiting_reason(reason: str) -> bool {
+    reason == "CrashLoopBackOff"
+        || reason == "ImagePullBackOff"
+        || reason == "ErrImagePull"
+        || reason == "CreateContainerConfigError"
+        || reason == "CreateContainerError"
+        || reason == "InvalidImageName"
+        || reason == "RunContainerError"
+        || reason == "ErrImageNeverPull"
+}
+
+fn base_resource(name: str, kind: str, ns: str, age: str, image: str, is_app: bool) -> Resource {
+    Resource {
+        name: name.clone()
+        kind: kind.clone()
+        ns: ns.clone()
+        pods: "—"
+        cpu_text: "0.00m"
+        mem_text: "0.00Mi"
+        cpu_fill: 0.0
+        mem_fill: 0.0
+        status_text: "Unknown"
+        status: .Neutral
+        is_app
+        age: age.clone()
+        image: image.clone()
+        restarts: 0u64
+        node: ""
+        cpu_detail: "Metrics unavailable"
+        mem_detail: "Metrics unavailable"
+        deleted: false
+        cpu_m: 0.0
+        mem_mi: 0.0
+    }
+}
+
+fn first_container_image(item: view std.json.Value, kind: str) -> str {
+    if kind == "Pod" {
+        if item.get_view("spec") is .Some(sp) {
+            if sp.get_view("containers") is .Some(cs) {
+                if cs.at_view(0u64) is .Some(c) {
+                    return j_str(c, "image")
+                }
+            }
+        }
+        return ""
+    }
+    if item.get_view("spec") is .Some(sp) {
+        if sp.get_view("template") is .Some(tpl) {
+            if tpl.get_view("spec") is .Some(tspec) {
+                if tspec.get_view("containers") is .Some(cs) {
+                    if cs.at_view(0u64) is .Some(c) {
+                        return j_str(c, "image")
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn parse_workload_item(item: view std.json.Value, now_ns: i64) -> Option<Resource> {
+    let kind = j_str(item, "kind")
+    let supported = kind == "Deployment"
+        || kind == "StatefulSet"
+        || kind == "DaemonSet"
+        || kind == "Job"
+        || kind == "CronJob"
+        || kind == "Pod"
+        || kind == "Service"
+        || kind == "Ingress"
+        || kind == "ConfigMap"
+        || kind == "Secret"
+        || kind == "ServiceAccount"
+        || kind == "ReplicaSet"
+        || kind == "PersistentVolumeClaim"
+        || kind == "HorizontalPodAutoscaler"
+        || kind == "NetworkPolicy"
+        || kind == "PodDisruptionBudget"
+        || kind == "LimitRange"
+        || kind == "ResourceQuota"
+        || kind == "Role"
+        || kind == "RoleBinding"
+    if !supported {
+        return .None
+    }
+    let metadata = item.get_view("metadata") ?? return .None
+    let name = j_str(metadata, "name")
+    if name.is_empty() {
+        return .None
+    }
+    let ns = j_str(metadata, "namespace")
+    if ns.is_empty() {
+        return .None
+    }
+    let age = human_age(j_str(metadata, "creationTimestamp"), now_ns)
+    let image = first_container_image(item, kind)
+    let is_app = kind == "Deployment" || kind == "StatefulSet" || kind == "DaemonSet" || kind == "Job" || kind == "CronJob"
+    let r = base_resource(name, kind, ns, age, image, is_app)
+
+    if kind == "Deployment" {
+        let desired = if item.get_view("spec") is .Some(sp) { j_u64_or(sp, "replicas", 1u64) } else { 1u64 }
+        let ready = if item.get_view("status") is .Some(st) { j_u64(st, "readyReplicas") } else { 0u64 }
+        let available = if item.get_view("status") is .Some(st) { j_u64(st, "availableReplicas") } else { 0u64 }
+        let updated = if item.get_view("status") is .Some(st) { j_u64(st, "updatedReplicas") } else { 0u64 }
+        let progressing_false = false
+        let available_false = false
+        let reason = ""
+        if item.get_view("status") is .Some(st) {
+            if st.get_view("conditions") is .Some(conds) {
+                let i = 0u64
+                while i < conds.len() {
+                    if conds.at_view(i) is .Some(c) {
+                        let ctype = j_str(c, "type")
+                        let cstatus = j_str(c, "status")
+                        if ctype == "Progressing" && cstatus == "False" {
+                            progressing_false = true
+                            reason = j_str(c, "reason")
+                        } else if ctype == "Available" && cstatus == "False" {
+                            available_false = true
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        r.pods = "${ready}/${desired}"
+        if desired == 0u64 {
+            r.status_text = "Scaled to zero"
+            r.status = .Neutral
+        } else if available >= desired && updated >= desired {
+            r.status_text = "Available"
+            r.status = .Healthy
+        } else if progressing_false {
+            r.status_text = if reason.is_empty() { "ProgressDeadlineExceeded" } else { reason }
+            r.status = .Failed
+        } else if available_false {
+            r.status_text = "Unavailable"
+            r.status = .Failed
+        } else {
+            r.status_text = "Progressing"
+            r.status = .Progressing
+        }
+    } else if kind == "StatefulSet" {
+        let desired = if item.get_view("spec") is .Some(sp) { j_u64_or(sp, "replicas", 1u64) } else { 1u64 }
+        let ready = if item.get_view("status") is .Some(st) { j_u64(st, "readyReplicas") } else { 0u64 }
+        let updated = if item.get_view("status") is .Some(st) { j_u64(st, "updatedReplicas") } else { 0u64 }
+        let current_rev = if item.get_view("status") is .Some(st) { j_str(st, "currentRevision") } else { "" }
+        let update_rev = if item.get_view("status") is .Some(st) { j_str(st, "updateRevision") } else { "" }
+        r.pods = "${ready}/${desired}"
+        if desired == 0u64 {
+            r.status_text = "Scaled to zero"
+            r.status = .Neutral
+        } else if ready >= desired && updated >= desired {
+            r.status_text = "Ready"
+            r.status = .Healthy
+        } else if !current_rev.is_empty() && !update_rev.is_empty() && current_rev != update_rev {
+            r.status_text = "Updating"
+            r.status = .Progressing
+        } else {
+            r.status_text = "Progressing"
+            r.status = .Progressing
+        }
+    } else if kind == "DaemonSet" {
+        let desired = if item.get_view("status") is .Some(st) { j_u64(st, "desiredNumberScheduled") } else { 0u64 }
+        let ready = if item.get_view("status") is .Some(st) { j_u64(st, "numberReady") } else { 0u64 }
+        r.pods = "${ready}/${desired}"
+        if desired == 0u64 {
+            r.status_text = "No nodes"
+            r.status = .Neutral
+        } else if ready >= desired {
+            r.status_text = "Available"
+            r.status = .Healthy
+        } else {
+            r.status_text = "Progressing"
+            r.status = .Progressing
+        }
+    } else if kind == "Job" {
+        let completions = if item.get_view("spec") is .Some(sp) { j_u64_or(sp, "completions", 1u64) } else { 1u64 }
+        let succeeded = if item.get_view("status") is .Some(st) { j_u64(st, "succeeded") } else { 0u64 }
+        let active = if item.get_view("status") is .Some(st) { j_u64(st, "active") } else { 0u64 }
+        let complete = false
+        let failed = false
+        let reason = ""
+        if item.get_view("status") is .Some(st) {
+            if st.get_view("conditions") is .Some(conds) {
+                let i = 0u64
+                while i < conds.len() {
+                    if conds.at_view(i) is .Some(c) {
+                        let ctype = j_str(c, "type")
+                        let cstatus = j_str(c, "status")
+                        if ctype == "Complete" && cstatus == "True" {
+                            complete = true
+                        } else if ctype == "Failed" && cstatus == "True" {
+                            failed = true
+                            reason = j_str(c, "reason")
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        let suspended = if item.get_view("spec") is .Some(sp) {
+            if sp.get_view("suspend") is .Some(s) { value_bool(s) } else { false }
+        } else {
+            false
+        }
+        r.pods = "${succeeded}/${completions}"
+        if complete {
+            r.status_text = "Complete"
+            r.status = .Healthy
+        } else if failed {
+            r.status_text = if reason.is_empty() { "Failed" } else { reason }
+            r.status = .Failed
+        } else if suspended {
+            r.status_text = "Suspended"
+            r.status = .Neutral
+        } else if active > 0u64 {
+            r.status_text = "Running"
+            r.status = .Progressing
+        } else {
+            r.status_text = "Pending"
+            r.status = .Progressing
+        }
+    } else if kind == "CronJob" {
+        let active = if item.get_view("status") is .Some(st) {
+            if st.get_view("active") is .Some(a) { a.len() } else { 0u64 }
+        } else {
+            0u64
+        }
+        let suspended = if item.get_view("spec") is .Some(sp) {
+            if sp.get_view("suspend") is .Some(s) { value_bool(s) } else { false }
+        } else {
+            false
+        }
+        r.pods = "${active}"
+        if suspended {
+            r.status_text = "Suspended"
+            r.status = .Neutral
+        } else if active > 0u64 {
+            r.status_text = "Active"
+            r.status = .Progressing
+        } else {
+            r.status_text = "Scheduled"
+            r.status = .Healthy
+        }
+    } else if kind == "Pod" {
+        let phase = if item.get_view("status") is .Some(st) { j_str(st, "phase") } else { "Unknown" }
+        let waiting_reason = ""
+        let restarts = 0u64
+        let ready_count = 0u64
+        let total_containers = 0u64
+        if item.get_view("status") is .Some(st) {
+            if st.get_view("containerStatuses") is .Some(cs) {
+                total_containers = cs.len()
+                let i = 0u64
+                while i < cs.len() {
+                    if cs.at_view(i) is .Some(c) {
+                        restarts += j_u64(c, "restartCount")
+                        if c.get_view("ready") is .Some(rv) && value_bool(rv) {
+                            ready_count += 1u64
+                        }
+                        if c.get_view("state") is .Some(state) {
+                            if state.get_view("waiting") is .Some(w) {
+                                let reason = j_str(w, "reason")
+                                if !reason.is_empty() {
+                                    waiting_reason = reason
+                                }
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        let all_ready = total_containers > 0u64 && ready_count == total_containers
+        r.pods = if all_ready { "1/1" } else { "0/1" }
+        r.restarts = restarts
+        r.node = if item.get_view("spec") is .Some(sp) { j_str(sp, "nodeName") } else { "" }
+        if !waiting_reason.is_empty() {
+            r.status_text = waiting_reason.clone()
+            r.status = if is_waiting_reason(waiting_reason) { .Failed } else { .Progressing }
+        } else if phase == "Failed" {
+            r.status_text = "Failed"
+            r.status = .Failed
+        } else if phase == "Succeeded" {
+            r.status_text = "Completed"
+            r.status = .Healthy
+        } else if phase == "Running" {
+            if all_ready {
+                r.status_text = "Running"
+                r.status = .Healthy
+            } else {
+                r.status_text = "NotReady"
+                r.status = .Progressing
+            }
+        } else if phase == "Pending" {
+            r.status_text = "Pending"
+            r.status = .Progressing
+        } else {
+            r.status_text = phase
+            r.status = .Neutral
+        }
+    } else if kind == "Service" {
+        let svc_type = if item.get_view("spec") is .Some(sp) {
+            let t = j_str(sp, "type")
+            if t.is_empty() { "ClusterIP" } else { t }
+        } else {
+            "ClusterIP"
+        }
+        r.status_text = svc_type
+        r.status = .Healthy
+        r.pods = "—"
+        r.cpu_detail = "Not applicable"
+        r.mem_detail = "Not applicable"
+    } else if kind == "Ingress" {
+        let has_address = if item.get_view("status") is .Some(st) {
+            if st.get_view("loadBalancer") is .Some(lb) {
+                if lb.get_view("ingress") is .Some(ing) { ing.len() > 0u64 } else { false }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if has_address {
+            r.status_text = "Active"
+            r.status = .Healthy
+        } else {
+            r.status_text = "Pending"
+            r.status = .Progressing
+        }
+        r.pods = "—"
+        r.cpu_detail = "Not applicable"
+        r.mem_detail = "Not applicable"
+    } else if kind == "ReplicaSet" {
+        let desired = if item.get_view("spec") is .Some(sp) { j_u64_or(sp, "replicas", 1u64) } else { 1u64 }
+        let ready = if item.get_view("status") is .Some(st) { j_u64(st, "readyReplicas") } else { 0u64 }
+        r.pods = "${ready}/${desired}"
+        if desired == 0u64 {
+            r.status_text = "Scaled to zero"
+            r.status = .Neutral
+        } else if ready >= desired {
+            r.status_text = "Ready"
+            r.status = .Healthy
+        } else {
+            r.status_text = "Progressing"
+            r.status = .Progressing
+        }
+    } else if kind == "PersistentVolumeClaim" {
+        let phase = if item.get_view("status") is .Some(st) { j_str(st, "phase") } else { "Pending" }
+        r.status_text = if phase.is_empty() { "Pending" } else { phase.clone() }
+        if phase == "Bound" {
+            r.status = .Healthy
+        } else if phase == "Lost" {
+            r.status = .Failed
+        } else {
+            r.status = .Progressing
+        }
+        r.pods = "—"
+        r.cpu_detail = "Not applicable"
+        r.mem_detail = "Not applicable"
+    } else if kind == "HorizontalPodAutoscaler" {
+        let current = if item.get_view("status") is .Some(st) { j_u64(st, "currentReplicas") } else { 0u64 }
+        let desired = if item.get_view("status") is .Some(st) { j_u64(st, "desiredReplicas") } else { 0u64 }
+        if desired > 0u64 && current < desired {
+            r.status_text = "Scaling"
+            r.status = .Progressing
+        } else {
+            r.status_text = "Active"
+            r.status = .Healthy
+        }
+        r.pods = "—"
+        r.cpu_detail = "Not applicable"
+        r.mem_detail = "Not applicable"
+    } else if kind == "PodDisruptionBudget" {
+        let current = if item.get_view("status") is .Some(st) { j_u64(st, "currentHealthy") } else { 0u64 }
+        let desired = if item.get_view("status") is .Some(st) { j_u64_or(st, "desiredHealthy", 1u64) } else { 1u64 }
+        r.pods = "${current}/${desired}"
+        if current >= desired {
+            r.status_text = "Healthy"
+            r.status = .Healthy
+        } else {
+            r.status_text = "At risk"
+            r.status = .Progressing
+        }
+        r.cpu_detail = "Not applicable"
+        r.mem_detail = "Not applicable"
+    } else if kind == "Secret" {
+        let stype = j_str(item, "type")
+        r.status_text = if stype.is_empty() || stype == "<none>" { "Secret" } else { stype.clone() }
+        r.status = .Neutral
+        r.pods = "—"
+        r.cpu_detail = "Not applicable"
+        r.mem_detail = "Not applicable"
+    } else {
+        r.status_text = "Active"
+        r.status = .Neutral
+        r.pods = "—"
+        r.cpu_detail = "Not applicable"
+        r.mem_detail = "Not applicable"
+    }
+    .Some(r)
+}
+
+struct RowMeta {
+    labels: Vec<(str, str)>,
+    annotations: Vec<(str, str)>,
+    owner_kind: str,
+    owner_name: str,
+}
+
+fn parse_row_metas(text: str) -> Vec<RowMeta> {
+    let out: Vec<RowMeta> = []
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let items = match cursor_field(root, "items") {
+        .Some(x) => x,
+        .None => return out
+    }
+    let it = items
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                let mut_labels: Vec<(str, str)> = []
+                let mut_ann: Vec<(str, str)> = []
+                let mut_ok = ""
+                let mut_on = ""
+                if cursor_field(el, "metadata") is .Some(md) {
+                    mut_labels = cursor_pairs_in(md, "labels")
+                    mut_ann = cursor_pairs_in(md, "annotations")
+                    if cursor_field(md, "ownerReferences") is .Some(refs0) {
+                        let refs = refs0
+                        let first = refs.next_elem() catch { std.json.Bad { .. } => .None }
+                        if first is .Some(refc) {
+                            mut_ok = cursor_str_or(refc, "kind", "")
+                            mut_on = cursor_str_or(refc, "name", "")
+                        }
+                    }
+                }
+                out.push(RowMeta { labels: move mut_labels, annotations: move mut_ann, owner_kind: move mut_ok, owner_name: move mut_on })
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+pub fn parse_workloads(text: str, now_ns: i64) -> Result<Vec<Resource>, str> {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err("kubectl returned unreadable resource data.")
+    }
+    let resources: Vec<Resource> = []
+    let metas = parse_row_metas(text)
+    if root.get_view("items") is .Some(items) {
+        let i = 0u64
+        while i < items.len() {
+            if items.at_view(i) is .Some(item) {
+                if parse_workload_item(item, now_ns) is .Some(r) {
+                    let r2 = r
+                    if i < metas.len() {
+                        r2.labels = metas[i].labels.clone()
+                        r2.annotations = metas[i].annotations.clone()
+                        r2.owner_kind = metas[i].owner_kind.clone()
+                        r2.owner_name = metas[i].owner_name.clone()
+                    }
+                    resources.push(move r2)
+                }
+            }
+            i += 1u64
+        }
+    }
+    .Ok(resources)
+}
+
+/// Parses the metadata-only Secret table produced by `secrets_metadata_args()`.
+/// Only namespace, name, type, and creation timestamp leave the cluster.
+pub fn parse_secret_rows(text: str, now_ns: i64) -> Vec<Resource> {
+    let out: Vec<Resource> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let parts = std.text.split_whitespace(lines[i])
+        if parts.len() < 4u64 {
+            continue
+        }
+        let ns = parts[0u64]
+        let name = parts[1u64]
+        let stype = parts[2u64]
+        let created = parts[3u64]
+        if ns.is_empty() || name.is_empty() {
+            continue
+        }
+        let age = human_age(created, now_ns)
+        let r = base_resource(name.clone(), "Secret", ns.clone(), age, "", false)
+        r.status_text = if stype.is_empty() || stype == "<none>" { "Secret" } else { stype.clone() }
+        r.status = .Neutral
+        r.pods = "—"
+        r.cpu_detail = "Not applicable"
+        r.mem_detail = "Not applicable"
+        out.push(move r)
+    }
+    out
+}
+
+fn append_secret_rows(mut resources: Vec<Resource>, text: str, now_ns: i64) {
+    let rows = parse_secret_rows(text, now_ns)
+    for i in 0..rows.len() {
+        resources.push(rows[i].clone())
+    }
+}
+
+pub fn parse_namespaces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return out }
+    if root.get_view("items") is .Some(items) {
+        let i = 0u64
+        while i < items.len() {
+            if items.at_view(i) is .Some(it) {
+                if j_str(it, "kind") == "Namespace" {
+                    if it.get_view("metadata") is .Some(md) {
+                        let name = j_str(md, "name")
+                        if !name.is_empty() { out.push(name) }
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    out.sort()
+    dedup_sorted(out)
+}
+
+fn dedup_sorted(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < items.len() {
+        if i == 0u64 || items[i] != items[i - 1u64] {
+            out.push(items[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn namespaces_from_resources(resources: Vec<Resource>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < resources.len() {
+        out.push(resources[i].ns.clone())
+        i += 1u64
+    }
+    out.sort()
+    dedup_sorted(out)
+}
+
+pub fn parse_nodes(text: str) -> NodeSummary {
+    let summary = NodeSummary { total: 0u64, ready: 0u64, alloc_cpu_m: 0.0, alloc_mem_mi: 0.0, alloc_pods: 0u64 }
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return summary }
+    if root.get_view("items") is .Some(items) {
+        let i = 0u64
+        while i < items.len() {
+            if items.at_view(i) is .Some(it) {
+                if j_str(it, "kind") == "Node" {
+                    summary.total += 1u64
+                    if it.get_view("status") is .Some(st) {
+                        let is_ready = false
+                        if st.get_view("conditions") is .Some(conds) {
+                            let k = 0u64
+                            while k < conds.len() {
+                                if conds.at_view(k) is .Some(c) {
+                                    if j_str(c, "type") == "Ready" && j_str(c, "status") == "True" {
+                                        is_ready = true
+                                    }
+                                }
+                                k += 1u64
+                            }
+                        }
+                        if is_ready { summary.ready += 1u64 }
+                        if st.get_view("allocatable") is .Some(al) {
+                            if al.get_view("cpu") is .Some(cv) { summary.alloc_cpu_m += parse_cpu_millis(value_str(cv)) }
+                            if al.get_view("memory") is .Some(mv) { summary.alloc_mem_mi += parse_mem_mib(value_str(mv)) }
+                            if al.get_view("pods") is .Some(pv) {
+                                summary.alloc_pods += parse_number(value_str(pv)).to_u64()
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    summary
+}
+
+pub fn parse_pod_metrics(text: str) -> Vec<PodMetric> {
+    let out: Vec<PodMetric> = []
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return out }
+    if root.get_view("items") is .Some(items) {
+        let i = 0u64
+        while i < items.len() {
+            if items.at_view(i) is .Some(it) {
+                if it.get_view("metadata") is .Some(md) {
+                    let name = j_str(md, "name")
+                    let ns = j_str(md, "namespace")
+                    if !name.is_empty() && !ns.is_empty() {
+                        let cpu_m = 0.0f32
+                        let mem_mi = 0.0f32
+                        if it.get_view("containers") is .Some(cs) {
+                            let k = 0u64
+                            while k < cs.len() {
+                                if cs.at_view(k) is .Some(c) {
+                                    if c.get_view("usage") is .Some(usage) {
+                                        if usage.get_view("cpu") is .Some(cv) { cpu_m += parse_cpu_millis(value_str(cv)) }
+                                        if usage.get_view("memory") is .Some(mv) { mem_mi += parse_mem_mib(value_str(mv)) }
+                                    }
+                                }
+                                k += 1u64
+                            }
+                        }
+                        out.push(PodMetric { name, ns, cpu_m, mem_mi })
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn is_controller_kind(kind: str) -> bool {
+    kind == "Deployment" || kind == "StatefulSet" || kind == "DaemonSet" || kind == "Job" || kind == "CronJob"
+}
+
+fn metric_matches_controller(resource_name: str, resource_kind: str, pod_name: str) -> bool {
+    if !is_controller_kind(resource_kind) {
+        return false
+    }
+    let n = resource_name.len()
+    if pod_name.len() <= n || !pod_name.starts_with(resource_name) {
+        return false
+    }
+    pod_name.byte(n) == 45u8
+}
+
+fn apply_pod_metrics(move resources: Vec<Resource>, metrics: Vec<PodMetric>, metrics_ok: bool) -> Vec<Resource> {
+    {
+    let slots: [Resource] = resources.view_of_mut()
+    let m = 0u64
+    while m < metrics.len() {
+        let pm = metrics[m]
+        let best = std.u64.MAX
+        let best_len = 0u64
+        let r = 0u64
+        while r < slots.len() {
+            if slots[r].ns == pm.ns && metric_matches_controller(slots[r].name, slots[r].kind, pm.name) {
+                let n = slots[r].name.len()
+                if n > best_len {
+                    best_len = n
+                    best = r
+                }
+            }
+            r += 1u64
+        }
+        if best != std.u64.MAX {
+            slots[best].cpu_m += pm.cpu_m
+            slots[best].mem_mi += pm.mem_mi
+        }
+        // A Pod row shows its own usage in All Resources; controller rows above
+        // aggregate the pods that belong to them.
+        let p = 0u64
+        while p < slots.len() {
+            if slots[p].kind == "Pod" && slots[p].ns == pm.ns && slots[p].name == pm.name {
+                slots[p].cpu_m += pm.cpu_m
+                slots[p].mem_mi += pm.mem_mi
+            }
+            p += 1u64
+        }
+        m += 1u64
+    }
+
+    let i = 0u64
+    while i < slots.len() {
+        let memory_kind = slots[i].is_app || slots[i].kind == "Pod"
+        if memory_kind {
+            if metrics_ok {
+                let cpu_m = slots[i].cpu_m
+                let mem_mi = slots[i].mem_mi
+                let cpu_text = format_cpu_millis(cpu_m)
+                let mem_text = format_mem_mib(mem_mi)
+                slots[i].cpu_text = cpu_text.clone()
+                slots[i].mem_text = mem_text.clone()
+                slots[i].cpu_fill = std.f32.clamp(cpu_m / 1_000.0, 0.0, 1.0)
+                slots[i].mem_fill = std.f32.clamp(mem_mi / 1_024.0, 0.0, 1.0)
+                slots[i].cpu_detail = "${cpu_text} used by matching pods"
+                slots[i].mem_detail = "${mem_text} used by matching pods"
+            } else {
+                slots[i].cpu_text = "0.00m"
+                slots[i].mem_text = "0.00Mi"
+                slots[i].cpu_detail = "Metrics unavailable"
+                slots[i].mem_detail = "Metrics unavailable"
+            }
+        }
+        i += 1u64
+    }
+    }
+    resources
+}
+
+fn namespace_metric_totals(namespaces: Vec<str>, metrics: Vec<PodMetric>) -> (Vec<f32>, Vec<f32>) {
+    let cpus: Vec<f32> = []
+    let mems: Vec<f32> = []
+    for _ in 0..namespaces.len() {
+        cpus.push(0.0)
+        mems.push(0.0)
+    }
+    let m = 0u64
+    while m < metrics.len() {
+        let pm = metrics[m]
+        let n = 0u64
+        while n < namespaces.len() {
+            if namespaces[n] == pm.ns {
+                cpus[n] += pm.cpu_m
+                mems[n] += pm.mem_mi
+                break
+            }
+            n += 1u64
+        }
+        m += 1u64
+    }
+    (cpus, mems)
+}
+
+fn version_from_json(text: str) -> str {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return "" }
+    let v = j_str(root, "gitVersion")
+    if v.is_empty() { "" } else { v }
+}
+
+pub fn assemble_snapshot(
+    move resources: Vec<Resource>,
+    namespaces_in: Vec<str>,
+    nodes: NodeSummary,
+    metrics: Vec<PodMetric>,
+    metrics_ok: bool,
+    version: str,
+) -> LiveSnapshot {
+    let namespaces = if namespaces_in.is_empty() { namespaces_from_resources(resources) } else { namespaces_in }
+    let (ns_cpu_m, ns_mem_mi) = namespace_metric_totals(namespaces, metrics)
+
+    let pods_used = 0u64
+    let p = 0u64
+    while p < resources.len() {
+        if resources[p].kind == "Pod" && resources[p].status_text != "Completed" {
+            pods_used += 1u64
+        }
+        p += 1u64
+    }
+    let resources = apply_pod_metrics(move resources, metrics, metrics_ok)
+
+    let cpu_used = 0.0f32
+    let mem_used = 0.0f32
+    for i in 0..ns_cpu_m.len() {
+        cpu_used += ns_cpu_m[i]
+        mem_used += ns_mem_mi[i]
+    }
+    let cpu_frac = if nodes.alloc_cpu_m > 0.0 && metrics_ok { std.f32.clamp(cpu_used / nodes.alloc_cpu_m, 0.0, 1.0) } else { 0.0 }
+    let mem_frac = if nodes.alloc_mem_mi > 0.0 && metrics_ok { std.f32.clamp(mem_used / nodes.alloc_mem_mi, 0.0, 1.0) } else { 0.0 }
+    let final_version = if version.is_empty() { "Kubernetes" } else { version.clone() }
+    let summary = LiveSummary {
+        cpu_frac
+        mem_frac
+        cpu_m: cpu_used
+        mem_mi: mem_used
+        cpu_cap_m: nodes.alloc_cpu_m
+        mem_cap_mi: nodes.alloc_mem_mi
+        pods_used
+        pods_cap: nodes.alloc_pods
+        nodes_ready: nodes.ready
+        nodes_total: nodes.total
+        metrics_ok
+        version: final_version
+    }
+    LiveSnapshot { namespaces, resources, summary, ns_cpu_m, ns_mem_mi }
+}
+
+fn workload_args(include_ingress: bool) -> Vec<str> {
+    if include_ingress {
+        [
+            "get"
+            "cronjobs,jobs,deployments,statefulsets,daemonsets,replicasets,pods,services,ingresses,configmaps,serviceaccounts,persistentvolumeclaims,horizontalpodautoscalers,networkpolicies,poddisruptionbudgets,limitranges,resourcequotas,roles,rolebindings"
+            "--all-namespaces"
+            "-o"
+            "json"
+        ]
+    } else {
+        [
+            "get"
+            "cronjobs,jobs,deployments,statefulsets,daemonsets,pods,services,configmaps,serviceaccounts"
+            "--all-namespaces"
+            "-o"
+            "json"
+        ]
+    }
+}
+
+fn secrets_metadata_args() -> Vec<str> {
+    [
+        "get"
+        "secrets"
+        "--all-namespaces"
+        "-o"
+        "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type,CREATED:.metadata.creationTimestamp"
+        "--no-headers=true"
+    ]
+}
+
+pub fn fetch_live_snapshot(program: str, kubeconfig: str, ctx: KubeContext, now_ns: i64) -> Result<LiveSnapshot, str> needs { std.sys.Process } {
+    let nodes_text = ""
+    let namespaces: Vec<str> = []
+    let meta_args: Vec<str> = ["get", "nodes,namespaces", "-o", "json"]
+    let meta = run_kubectl(program, kubeconfig, ctx.name, meta_args, 15_000_000_000u64)
+    if meta is .Ok(meta_json) {
+        namespaces = parse_namespaces(meta_json)
+        nodes_text = meta_json
+    } else {
+        let ns_args: Vec<str> = ["get", "namespaces", "-o", "json"]
+        if run_kubectl(program, kubeconfig, ctx.name, ns_args, 12_000_000_000u64) is .Ok(ns_json) {
+            namespaces = parse_namespaces(ns_json)
+        }
+        let node_args: Vec<str> = ["get", "nodes", "-o", "json"]
+        if run_kubectl(program, kubeconfig, ctx.name, node_args, 12_000_000_000u64) is .Ok(node_json) {
+            nodes_text = node_json
+        }
+    }
+
+    let primary = run_kubectl(program, kubeconfig, ctx.name, workload_args(true), 25_000_000_000u64)
+    let work_json = match primary {
+        .Ok(text) => text,
+        .Err(first_error) => {
+            let fallback = run_kubectl(program, kubeconfig, ctx.name, workload_args(false), 25_000_000_000u64)
+            match fallback {
+                .Ok(text) => text,
+                .Err(_) => return .Err(first_error)
+            }
+        }
+    }
+    let resources = parse_workloads(work_json, now_ns)?
+    if run_kubectl(program, kubeconfig, ctx.name, secrets_metadata_args(), 12_000_000_000u64) is .Ok(secret_text) {
+        append_secret_rows(mut resources, secret_text, now_ns)
+    }
+    let nodes = parse_nodes(nodes_text)
+
+    let metrics_args: Vec<str> = ["get", "--raw", "/apis/metrics.k8s.io/v1beta1/pods"]
+    let metrics_result = run_kubectl(program, kubeconfig, ctx.name, metrics_args, 8_000_000_000u64)
+    let metrics_ok = metrics_result is .Ok(_)
+    let metrics = match metrics_result {
+        .Ok(text) => parse_pod_metrics(text),
+        .Err(_) => Vec.new()
+    }
+
+    let version_args: Vec<str> = ["get", "--raw", "/version"]
+    let version = match run_kubectl(program, kubeconfig, ctx.name, version_args, 6_000_000_000u64) {
+        .Ok(text) => version_from_json(text),
+        .Err(_) => ""
+    }
+
+    .Ok(assemble_snapshot(move resources, namespaces, nodes, metrics, metrics_ok, version))
+}
+
+// ---------------------------------------------------------------------------
+// Live actions
+
+pub fn can_restart_live(kind: str) -> bool {
+    kind == "Deployment" || kind == "StatefulSet" || kind == "DaemonSet" || kind == "Pod" || kind == "CronJob"
+}
+
+pub fn resource_arg(kind: str) -> str {
+    if kind == "CronJob" {
+        "cronjob"
+    } else if kind == "Job" {
+        "job"
+    } else if kind == "Deployment" {
+        "deployment"
+    } else if kind == "StatefulSet" {
+        "statefulset"
+    } else if kind == "DaemonSet" {
+        "daemonset"
+    } else if kind == "Pod" {
+        "pod"
+    } else if kind == "Service" {
+        "service"
+    } else if kind == "Ingress" {
+        "ingress"
+    } else if kind == "ConfigMap" {
+        "configmap"
+    } else if kind == "Secret" {
+        "secret"
+    } else if kind == "ServiceAccount" {
+        "serviceaccount"
+    } else if kind == "ReplicaSet" {
+        "replicaset"
+    } else if kind == "PersistentVolumeClaim" {
+        "persistentvolumeclaim"
+    } else if kind == "HorizontalPodAutoscaler" {
+        "horizontalpodautoscaler"
+    } else if kind == "NetworkPolicy" {
+        "networkpolicy"
+    } else if kind == "PodDisruptionBudget" {
+        "poddisruptionbudget"
+    } else if kind == "LimitRange" {
+        "limitrange"
+    } else if kind == "ResourceQuota" {
+        "resourcequota"
+    } else if kind == "Role" {
+        "role"
+    } else if kind == "RoleBinding" {
+        "rolebinding"
+    } else {
+        "resource"
+    }
+}
+
+pub fn restart_live_args(r: Resource, suffix: u64) -> Vec<str> {
+    if r.kind == "CronJob" {
+        [
+            "create"
+            "job"
+            "${r.name}-manual-${suffix}"
+            "--from=cronjob/${r.name}"
+            "-n"
+            r.ns.clone()
+        ]
+    } else if r.kind == "Pod" {
+        [
+            "delete"
+            "pod/${r.name}"
+            "-n"
+            r.ns.clone()
+            "--wait=false"
+        ]
+    } else {
+        [
+            "rollout"
+            "restart"
+            "${resource_arg(r.kind)}/${r.name}"
+            "-n"
+            r.ns.clone()
+        ]
+    }
+}
+
+pub fn delete_live_args(r: Resource) -> Vec<str> {
+    [
+        "delete"
+        "${resource_arg(r.kind)}/${r.name}"
+        "-n"
+        r.ns.clone()
+        "--ignore-not-found"
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Resource detail data (labels, containers, services, logs, events, YAML)
+
+pub struct ImageEntry {
+    pub container: str
+    pub image: str
+}
+
+pub struct ContainerDetail {
+    pub name: str
+    pub image: str
+    pub is_init: bool
+    pub ready: bool
+    pub restarts: u64
+    pub cpu_m: f32
+    pub mem_mi: f32
+    pub status_text: str
+    pub status: StatusKind
+}
+
+pub struct ServicePortInfo {
+    pub port: str
+    pub target: str
+    pub name: str
+    pub protocol: str
+}
+
+pub struct ServiceBinding {
+    pub name: str
+    pub kind: str
+    pub ports: Vec<ServicePortInfo>
+}
+
+pub struct IngressInfo {
+    pub name: str
+    pub hosts: str
+    pub paths: str
+    pub services: str
+}
+
+pub struct ConfigMapInfo {
+    pub name: str
+    pub data: Vec<(str, str)>
+}
+
+pub struct PvcInfo {
+    pub name: str
+    pub status: str
+    pub capacity: str
+    pub access: str
+    pub storage_class: str
+}
+
+pub struct EventInfo {
+    pub kind: str
+    pub reason: str
+    pub message: str
+    pub age: str
+    pub count: u64,
+    pub source: str
+}
+
+pub struct LiveDetail {
+    pub age: str
+    pub images: Vec<ImageEntry>
+    pub labels: Vec<(str, str)>
+    pub annotations: Vec<(str, str)>
+    pub selector: Vec<(str, str)>
+    pub containers: Vec<ContainerDetail>
+    pub node: str
+    pub owner_kind: str
+    pub owner_name: str
+    pub req_cpu_m: f32
+    pub req_mem_mi: f32
+    pub lim_cpu_m: f32
+    pub lim_mem_mi: f32
+    pub services: Vec<ServiceBinding>
+    pub ingresses: Vec<IngressInfo>
+    pub config_maps: Vec<ConfigMapInfo>
+    pub pvcs: Vec<PvcInfo>
+}
+
+fn cursor_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let opt = c.get_field(key) catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(x) => .Some(x),
+        .None => .None
+    }
+}
+
+fn cursor_pairs_in(parent: std.json.Cursor, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let obj = match cursor_field(parent, key) {
+        .Some(x) => x,
+        .None => return out
+    }
+    let it = obj
+    loop {
+        let next = it.next_field() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(field) => {
+                let k = field.key_str() catch { std.json.Bad { .. } => continue }
+                let v = field.value.as_str() catch { std.json.Bad { .. } => continue }
+                if !k.is_empty() {
+                    out.push((k, v))
+                }
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+fn cursor_str_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    c.str_or(key, fallback) catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+fn cursor_u64_or(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    c.u64_or(key, fallback) catch { std.json.Bad { .. } => fallback }
+}
+
+fn cursor_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    c.bool_or(key, fallback) catch { std.json.Bad { .. } => fallback }
+}
+
+fn cursor_pairs_sum(selector: Vec<(str, str)>, pod_labels: Vec<(str, str)>) -> bool {
+    if selector.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < selector.len() {
+        let found = false
+        let j = 0u64
+        while j < pod_labels.len() {
+            if pod_labels[j].0 == selector[i].0 && pod_labels[j].1 == selector[i].1 {
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        if !found {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn containers_from_spec(spec: std.json.Cursor, field: str, is_init: bool) -> Vec<ContainerDetail> {
+    let out: Vec<ContainerDetail> = []
+    let arr = match cursor_field(spec, field) {
+        .Some(x) => x,
+        .None => return out
+    }
+    let it = arr
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                let name = cursor_str_or(el, "name", "")
+                if !name.is_empty() {
+                    let image = cursor_str_or(el, "image", "")
+                    out.push(ContainerDetail {
+                        name
+                        image
+                        is_init
+                        ready: false
+                        restarts: 0u64
+                        cpu_m: 0.0
+                        mem_mi: 0.0
+                        status_text: "Waiting"
+                        status: .Neutral
+                    })
+                }
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+fn images_from_containers(containers: Vec<ContainerDetail>) -> Vec<ImageEntry> {
+    let out: Vec<ImageEntry> = []
+    let i = 0u64
+    while i < containers.len() {
+        if !containers[i].is_init {
+            out.push(ImageEntry { container: containers[i].name.clone(), image: containers[i].image.clone() })
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn apply_container_statuses(move containers: Vec<ContainerDetail>, status: Option<std.json.Cursor>, field: str) -> Vec<ContainerDetail> {
+    let st = match status {
+        .Some(x) => x,
+        .None => return containers
+    }
+    let arr = match cursor_field(st, field) {
+        .Some(x) => x,
+        .None => return containers
+    }
+    {
+    let slots: [ContainerDetail] = containers.view_of_mut()
+    let it = arr
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                let cname = cursor_str_or(el, "name", "")
+                if !cname.is_empty() {
+                    let i = 0u64
+                    while i < slots.len() {
+                        if slots[i].name == cname && slots[i].is_init == (field == "initContainerStatuses") {
+                            slots[i].ready = cursor_bool_or(el, "ready", false)
+                            slots[i].restarts = cursor_u64_or(el, "restartCount", 0u64)
+                            if cursor_field(el, "state") is .Some(state) {
+                                if cursor_field(state, "waiting") is .Some(w) {
+                                    let reason = cursor_str_or(w, "reason", "Waiting")
+                                    slots[i].status_text = reason.clone()
+                                    slots[i].status = if is_waiting_reason(reason) { .Failed } else { .Progressing }
+                                } else if cursor_field(state, "terminated") is .Some(t) {
+                                    let reason = cursor_str_or(t, "reason", "")
+                                    let exit_code = cursor_u64_or(t, "exitCode", 0u64)
+                                    if exit_code == 0u64 {
+                                        slots[i].status_text = "Terminated"
+                                        slots[i].status = .Healthy
+                                    } else if !reason.is_empty() {
+                                        slots[i].status_text = reason
+                                        slots[i].status = .Failed
+                                    } else {
+                                        slots[i].status_text = "Terminated"
+                                        slots[i].status = .Failed
+                                    }
+                                } else {
+                                    slots[i].status_text = if slots[i].ready { "Running" } else { "Running" }
+                                    slots[i].status = if slots[i].ready { .Healthy } else { .Progressing }
+                                }
+                            }
+                            break
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    }
+    containers
+}
+
+fn resource_totals(spec: std.json.Cursor, field: str, multiplier: f32) -> (f32, f32, f32, f32) {
+    let req_cpu = 0.0f32
+    let req_mem = 0.0f32
+    let lim_cpu = 0.0f32
+    let lim_mem = 0.0f32
+    let arr = match cursor_field(spec, field) {
+        .Some(x) => x,
+        .None => return (0.0, 0.0, 0.0, 0.0)
+    }
+    let it = arr
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                if cursor_field(el, "resources") is .Some(res) {
+                    if cursor_field(res, "requests") is .Some(rq) {
+                        if cursor_field(rq, "cpu") is .Some(cv) {
+                            let s = cv.as_str() catch { std.json.Bad { .. } => "0" }
+                            req_cpu += parse_cpu_millis(s)
+                        }
+                        if cursor_field(rq, "memory") is .Some(mv) {
+                            let s = mv.as_str() catch { std.json.Bad { .. } => "0" }
+                            req_mem += parse_mem_mib(s)
+                        }
+                    }
+                    if cursor_field(res, "limits") is .Some(lm) {
+                        if cursor_field(lm, "cpu") is .Some(cv) {
+                            let s = cv.as_str() catch { std.json.Bad { .. } => "0" }
+                            lim_cpu += parse_cpu_millis(s)
+                        }
+                        if cursor_field(lm, "memory") is .Some(mv) {
+                            let s = mv.as_str() catch { std.json.Bad { .. } => "0" }
+                            lim_mem += parse_mem_mib(s)
+                        }
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    (req_cpu * multiplier, req_mem * multiplier, lim_cpu * multiplier, lim_mem * multiplier)
+}
+
+fn workload_template_data(spec: std.json.Cursor, kind: str) -> (Vec<ImageEntry>, f32, f32, f32, f32) {
+    let ts_opts: Vec<std.json.Cursor> = []
+    if kind == "CronJob" {
+        if cursor_field(spec, "jobTemplate") is .Some(jt) {
+            if cursor_field(jt, "spec") is .Some(jspec) {
+                if cursor_field(jspec, "template") is .Some(jtpl) {
+                    if cursor_field(jtpl, "spec") is .Some(its_spec) {
+                        ts_opts.push(its_spec)
+                    }
+                }
+            }
+        }
+    } else if cursor_field(spec, "template") is .Some(tpl) {
+        if cursor_field(tpl, "spec") is .Some(tspec) {
+            ts_opts.push(tspec)
+        }
+    }
+    if !ts_opts.is_empty() {
+        let tspec = ts_opts[0u64]
+        let containers = containers_from_spec(tspec, "containers", false)
+        let imgs = images_from_containers(containers)
+        let multiplier = if kind == "Deployment" || kind == "StatefulSet" {
+            std.num.max(cursor_u64_or(spec, "replicas", 1u64), 1u64).to_f32()
+        } else if kind == "Job" {
+            std.num.max(cursor_u64_or(spec, "parallelism", 1u64), 1u64).to_f32()
+        } else {
+            1.0
+        }
+        let (rq_cpu, rq_mem, lm_cpu, lm_mem) = resource_totals(tspec, "containers", multiplier)
+        return (imgs, rq_cpu, rq_mem, lm_cpu, lm_mem)
+    }
+    ([], 0.0, 0.0, 0.0, 0.0)
+}
+
+pub fn parse_live_detail(kind: str, name: str, ns: str, text: str, now_ns: i64) -> Result<LiveDetail, str> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let meta = root.field("metadata") catch { std.json.Bad { .. } => return .Err("kubectl returned an unreadable resource.") }
+    let age = human_age(cursor_str_or(meta, "creationTimestamp", ""), now_ns)
+    let d = LiveDetail {
+        age
+        images: []
+        labels: cursor_pairs_in(meta, "labels")
+        annotations: cursor_pairs_in(meta, "annotations")
+        selector: []
+        containers: []
+        node: ""
+        owner_kind: ""
+        owner_name: ""
+        req_cpu_m: 0.0
+        req_mem_mi: 0.0
+        lim_cpu_m: 0.0
+        lim_mem_mi: 0.0
+        services: []
+        ingresses: []
+        config_maps: []
+        pvcs: []
+    }
+    if cursor_field(meta, "ownerReferences") is .Some(refs) {
+        let it = refs
+        let first = it.next_elem() catch { std.json.Bad { .. } => .None }
+        if first is .Some(ref_c) {
+            d.owner_kind = cursor_str_or(ref_c, "kind", "")
+            d.owner_name = cursor_str_or(ref_c, "name", "")
+        }
+    }
+    let spec_opt = cursor_field(root, "spec")
+    let status_opt = cursor_field(root, "status")
+    if kind == "Pod" {
+        if spec_opt is .Some(spec) {
+            d.node = cursor_str_or(spec, "nodeName", "")
+            let containers = containers_from_spec(spec, "initContainers", true)
+            let main_containers = containers_from_spec(spec, "containers", false)
+            d.images = images_from_containers(main_containers.clone())
+            for i in 0..main_containers.len() {
+                containers.push(main_containers[i].clone())
+            }
+            if status_opt is .Some(status) {
+                containers = apply_container_statuses(move containers, .Some(status), "initContainerStatuses")
+                containers = apply_container_statuses(move containers, .Some(status), "containerStatuses")
+            }
+            d.containers = move containers
+            let (rq_cpu, rq_mem, lm_cpu, lm_mem) = resource_totals(spec, "containers", 1.0)
+            d.req_cpu_m = rq_cpu
+            d.req_mem_mi = rq_mem
+            d.lim_cpu_m = lm_cpu
+            d.lim_mem_mi = lm_mem
+        }
+    } else if spec_opt is .Some(spec) {
+        if kind == "Deployment" || kind == "StatefulSet" || kind == "DaemonSet" || kind == "Job" || kind == "CronJob" {
+            let sel_opt = cursor_field(spec, "selector")
+            if sel_opt is .Some(sel) && cursor_field(sel, "matchLabels") is .Some(ml) {
+                let it = ml
+                let out: Vec<(str, str)> = []
+                loop {
+                    let f = it.next_field() catch { std.json.Bad { .. } => break }
+                    match f {
+                        .Some(field) => {
+                            let k = field.key_str() catch { std.json.Bad { .. } => continue }
+                            let v = field.value.as_str() catch { std.json.Bad { .. } => continue }
+                            if !k.is_empty() { out.push((k, v)) }
+                        }
+                        .None => break
+                    }
+                }
+                d.selector = move out
+            }
+        }
+        let (imgs, rq_cpu, rq_mem, lm_cpu, lm_mem) = workload_template_data(spec, kind)
+        d.images = move imgs
+        d.req_cpu_m = rq_cpu
+        d.req_mem_mi = rq_mem
+        d.lim_cpu_m = lm_cpu
+        d.lim_mem_mi = lm_mem
+    }
+    .Ok(d)
+}
+
+fn apply_container_metrics(move containers: Vec<ContainerDetail>, text: str) -> Vec<ContainerDetail> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let arr = match cursor_field(root, "containers") {
+        .Some(x) => x,
+        .None => return containers
+    }
+    {
+    let slots: [ContainerDetail] = containers.view_of_mut()
+    let it = arr
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                let cname = cursor_str_or(el, "name", "")
+                if !cname.is_empty() && cursor_field(el, "usage") is .Some(usage) {
+                    let cpu = 0.0f32
+                    let mem = 0.0f32
+                    if cursor_field(usage, "cpu") is .Some(cv) {
+                        let s = cv.as_str() catch { std.json.Bad { .. } => "0" }
+                        cpu = parse_cpu_millis(s)
+                    }
+                    if cursor_field(usage, "memory") is .Some(mv) {
+                        let s = mv.as_str() catch { std.json.Bad { .. } => "0" }
+                        mem = parse_mem_mib(s)
+                    }
+                    let i = 0u64
+                    while i < slots.len() {
+                        if slots[i].name == cname {
+                            slots[i].cpu_m = cpu
+                            slots[i].mem_mi = mem
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    }
+    containers
+}
+
+fn cursor_port_value(v: std.json.Cursor) -> str {
+    let s = v.as_str() catch { std.json.Bad { .. } => return cursor_number_text(v) }
+    if !s.is_empty() {
+        return s
+    }
+    cursor_number_text(v)
+}
+
+fn cursor_number_text(v: std.json.Cursor) -> str {
+    let n = v.as_u64() catch { std.json.Bad { .. } => 0u64 }
+    "${n}"
+}
+
+fn parse_services_for_selector(text: str, ns: str, selector: Vec<(str, str)>) -> Vec<ServiceBinding> {
+    let out: Vec<ServiceBinding> = []
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let items = match cursor_field(root, "items") {
+        .Some(x) => x,
+        .None => return out
+    }
+    let it = items
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                if cursor_str_or(el, "kind", "") == "Service" && cursor_field(el, "metadata") is .Some(md) {
+                    if cursor_str_or(md, "namespace", "") == ns {
+                        let sname = cursor_str_or(md, "name", "")
+                        if cursor_field(el, "spec") is .Some(spec) {
+                            let svc_sel = cursor_pairs_in(spec, "selector")
+                            if !sname.is_empty() && cursor_pairs_sum(svc_sel, selector) {
+                                let ports: Vec<ServicePortInfo> = []
+                                if cursor_field(spec, "ports") is .Some(parr) {
+                                    let pit = parr
+                                    loop {
+                                        let pn = pit.next_elem() catch { std.json.Bad { .. } => break }
+                                        match pn {
+                                            .Some(pe) => {
+                                                let pnum = if cursor_field(pe, "port") is .Some(pv) { cursor_port_value(pv) } else { "" }
+                                                let tgt = if cursor_field(pe, "targetPort") is .Some(tv) { cursor_port_value(tv) } else { "" }
+                                                let pname = cursor_str_or(pe, "name", "")
+                                                let proto = cursor_str_or(pe, "protocol", "TCP")
+                                                ports.push(ServicePortInfo { port: pnum, target: tgt, name: pname, protocol: proto })
+                                            }
+                                            .None => break
+                                        }
+                                    }
+                                }
+                                out.push(ServiceBinding { name: sname, kind: cursor_str_or(spec, "type", "ClusterIP"), ports })
+                            }
+                        }
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+fn push_unique(mut out: Vec<str>, value: str) {
+    if value.is_empty() { return }
+    for i in 0..out.len() {
+        if out[i] == value { return }
+    }
+    out.push(value.clone())
+}
+
+fn join_items(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+fn contains_str(items: Vec<str>, value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value { return true }
+    }
+    false
+}
+
+pub fn workload_prefix_for(name: str) -> str {
+    let last = name.len()
+    while last > 0u64 && name.byte(last - 1u64) != 45u8 {
+        last -= 1u64
+    }
+    if last > 1u64 {
+        let tail = name[last..].clone()
+        if tail == "web" || tail == "queue" || tail == "worker" || tail == "cache" || tail == "cron" || tail == "migrate" || tail == "horizon" || tail == "scheduler" {
+            return name[0..last - 1u64].clone()
+        }
+    }
+    name.clone()
+}
+
+fn collect_podspec_refs(podspec: std.json.Cursor, mut cm_names: Vec<str>, mut pvc_names: Vec<str>) {
+    if cursor_field(podspec, "volumes") is .Some(vols) {
+        let it = vols
+        loop {
+            let next = it.next_elem() catch { std.json.Bad { .. } => break }
+            match next {
+                .Some(vol) => {
+                    if cursor_field(vol, "configMap") is .Some(cm) {
+                        push_unique(mut cm_names, cursor_str_or(cm, "name", ""))
+                    }
+                    if cursor_field(vol, "persistentVolumeClaim") is .Some(pvc) {
+                        push_unique(mut pvc_names, cursor_str_or(pvc, "claimName", ""))
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+    let containers = ["containers", "initContainers", "ephemeralContainers"]
+    for ck in 0..containers.len() {
+        if cursor_field(podspec, containers[ck]) is .Some(clist) {
+            let it = clist
+            loop {
+                let next = it.next_elem() catch { std.json.Bad { .. } => break }
+                match next {
+                    .Some(cont) => {
+                        if cursor_field(cont, "envFrom") is .Some(ef) {
+                            let eit = ef
+                            loop {
+                                let en = eit.next_elem() catch { std.json.Bad { .. } => break }
+                                match en {
+                                    .Some(entry) => if cursor_field(entry, "configMapRef") is .Some(cm) {
+                                        push_unique(mut cm_names, cursor_str_or(cm, "name", ""))
+                                    }
+                                    .None => break
+                                }
+                            }
+                        }
+                        if cursor_field(cont, "env") is .Some(envs) {
+                            let eit = envs
+                            loop {
+                                let en = eit.next_elem() catch { std.json.Bad { .. } => break }
+                                match en {
+                                    .Some(entry) => if cursor_field(entry, "valueFrom") is .Some(vf) && cursor_field(vf, "configMapKeyRef") is .Some(cm) {
+                                        push_unique(mut cm_names, cursor_str_or(cm, "name", ""))
+                                    }
+                                    .None => break
+                                }
+                            }
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_workload_refs(text: str) -> (Vec<str>, Vec<str>) {
+    let cm_names: Vec<str> = []
+    let pvc_names: Vec<str> = []
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let kind = cursor_str_or(root, "kind", "")
+    if cursor_field(root, "spec") is .Some(spec) {
+        if kind == "Pod" {
+            collect_podspec_refs(spec, mut cm_names, mut pvc_names)
+        } else if kind == "CronJob" {
+            if cursor_field(spec, "jobTemplate") is .Some(jt) && cursor_field(jt, "spec") is .Some(jspec) && cursor_field(jspec, "template") is .Some(tpl) && cursor_field(tpl, "spec") is .Some(podspec) {
+                collect_podspec_refs(podspec, mut cm_names, mut pvc_names)
+            }
+        } else if cursor_field(spec, "template") is .Some(tpl) && cursor_field(tpl, "spec") is .Some(podspec) {
+            collect_podspec_refs(podspec, mut cm_names, mut pvc_names)
+        }
+    }
+    (move cm_names, move pvc_names)
+}
+
+fn parse_ingresses_for_services(text: str, ns: str, services: Vec<ServiceBinding>) -> Vec<IngressInfo> {
+    let out: Vec<IngressInfo> = []
+    let svc_names: Vec<str> = []
+    for i in 0..services.len() {
+        push_unique(mut svc_names, services[i].name.clone())
+    }
+    if svc_names.is_empty() { return out }
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let items = match cursor_field(root, "items") {
+        .Some(x) => x,
+        .None => return out
+    }
+    let it = items
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                if cursor_str_or(el, "kind", "") == "Ingress" && cursor_field(el, "metadata") is .Some(md) && cursor_str_or(md, "namespace", "") == ns {
+                    let name = cursor_str_or(md, "name", "")
+                    let hosts: Vec<str> = []
+                    let paths: Vec<str> = []
+                    let backends: Vec<str> = []
+                    if cursor_field(el, "spec") is .Some(spec) {
+                        if cursor_field(spec, "defaultBackend") is .Some(db) && cursor_field(db, "service") is .Some(dbs) {
+                            push_unique(mut backends, cursor_str_or(dbs, "name", ""))
+                        }
+                        if cursor_field(spec, "rules") is .Some(rules) {
+                            let rit = rules
+                            loop {
+                                let rn = rit.next_elem() catch { std.json.Bad { .. } => break }
+                                match rn {
+                                    .Some(rule) => {
+                                        let host = cursor_str_or(rule, "host", "")
+                                        push_unique(mut hosts, if host.is_empty() { "*" } else { host })
+                                        if cursor_field(rule, "http") is .Some(http) && cursor_field(http, "paths") is .Some(plist) {
+                                            let pit = plist
+                                            loop {
+                                                let pn = pit.next_elem() catch { std.json.Bad { .. } => break }
+                                                match pn {
+                                                    .Some(pe) => {
+                                                        let p = cursor_str_or(pe, "path", "/")
+                                                        push_unique(mut paths, if p.is_empty() { "/" } else { p })
+                                                        if cursor_field(pe, "backend") is .Some(be) {
+                                                            if cursor_field(be, "service") is .Some(bs) {
+                                                                push_unique(mut backends, cursor_str_or(bs, "name", ""))
+                                                            } else {
+                                                                push_unique(mut backends, cursor_str_or(be, "serviceName", ""))
+                                                            }
+                                                        }
+                                                    }
+                                                    .None => break
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .None => break
+                                }
+                            }
+                        }
+                    }
+                    let matched = false
+                    for b in 0..backends.len() {
+                        if contains_str(svc_names, backends[b].clone()) { matched = true }
+                    }
+                    if !name.is_empty() && matched {
+                        out.push(IngressInfo {
+                            name
+                            hosts: join_items(hosts, ", ")
+                            paths: join_items(paths, ", ")
+                            services: join_items(backends, ", ")
+                        })
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+fn parse_config_maps_for_workload(text: str, ns: str, refs: Vec<str>, prefix: str) -> Vec<ConfigMapInfo> {
+    let out: Vec<ConfigMapInfo> = []
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let items = match cursor_field(root, "items") {
+        .Some(x) => x,
+        .None => return out
+    }
+    let it = items
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                if cursor_str_or(el, "kind", "") == "ConfigMap" && cursor_field(el, "metadata") is .Some(md) && cursor_str_or(md, "namespace", "") == ns {
+                    let name = cursor_str_or(md, "name", "")
+                    let pfx = if prefix.is_empty() { "" } else { "${prefix}-" }
+                    let matched = contains_str(refs, name.clone()) || (!prefix.is_empty() && (name == prefix || name.starts_with(pfx)))
+                    if !name.is_empty() && matched {
+                        let data = cursor_pairs_in(el, "data")
+                        data.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+                            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+                        })
+                        out.push(ConfigMapInfo { name, data })
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+fn parse_pvcs_for_workload(text: str, ns: str, refs: Vec<str>, prefix: str) -> Vec<PvcInfo> {
+    let out: Vec<PvcInfo> = []
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let items = match cursor_field(root, "items") {
+        .Some(x) => x,
+        .None => return out
+    }
+    let it = items
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                if cursor_str_or(el, "kind", "") == "PersistentVolumeClaim" && cursor_field(el, "metadata") is .Some(md) && cursor_str_or(md, "namespace", "") == ns {
+                    let name = cursor_str_or(md, "name", "")
+                    let pfx = if prefix.is_empty() { "" } else { "${prefix}-" }
+                    let matched = contains_str(refs, name.clone()) || (!prefix.is_empty() && name.starts_with(pfx))
+                    if !name.is_empty() && matched {
+                        let mut_status = "Pending"
+                        if cursor_field(el, "status") is .Some(st) {
+                            let ph = cursor_str_or(st, "phase", "")
+                            if !ph.is_empty() { mut_status = ph }
+                        }
+                        let mut_capacity = ""
+                        let mut_access = ""
+                        let mut_class = ""
+                        if cursor_field(el, "spec") is .Some(spec) {
+                            if cursor_field(spec, "resources") is .Some(res) && cursor_field(res, "requests") is .Some(req) {
+                                let capv = cursor_str_or(req, "storage", "")
+                                if !capv.is_empty() { mut_capacity = capv }
+                            }
+                            if cursor_field(spec, "accessModes") is .Some(am) {
+                                let modes: Vec<str> = []
+                                let ait = am
+                                loop {
+                                    let an = ait.next_elem() catch { std.json.Bad { .. } => break }
+                                    match an {
+                                        .Some(v) => {
+                                            let s = v.as_str() catch { std.json.Bad { .. } => continue }
+                                            if !s.is_empty() { modes.push(s.clone()) }
+                                        }
+                                        .None => break
+                                    }
+                                }
+                                mut_access = join_items(modes, ", ")
+                            }
+                            let sc = cursor_str_or(spec, "storageClassName", "")
+                            if !sc.is_empty() { mut_class = sc }
+                        }
+                        out.push(PvcInfo { name, status: mut_status, capacity: mut_capacity, access: mut_access, storage_class: mut_class })
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+pub fn parse_related_resources(related_text: str, workload_text: str, ns: str, selector: Vec<(str, str)>) -> (Vec<ServiceBinding>, Vec<IngressInfo>, Vec<ConfigMapInfo>, Vec<PvcInfo>) {
+    let services = parse_services_for_selector(related_text.clone(), ns.clone(), selector)
+    let (cm_refs, pvc_refs) = parse_workload_refs(workload_text.clone())
+    let bytes = std.bytes.of_str(workload_text)
+    let root = std.json.Cursor.new(bytes)
+    let mut_name = ""
+    if cursor_field(root, "metadata") is .Some(md) {
+        mut_name = cursor_str_or(md, "name", "")
+    }
+    let prefix = workload_prefix_for(mut_name)
+    let ingresses = parse_ingresses_for_services(related_text.clone(), ns.clone(), services.clone())
+    let config_maps = parse_config_maps_for_workload(related_text.clone(), ns.clone(), cm_refs, prefix.clone())
+    let pvcs = parse_pvcs_for_workload(related_text, ns, pvc_refs, prefix)
+    (move services, move ingresses, move config_maps, move pvcs)
+}
+
+pub fn fetch_live_detail(program: str, kubeconfig: str, ctx: KubeContext, kind: str, name: str, ns: str, now_ns: i64) -> Result<LiveDetail, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["get", "${resource_arg(kind)}/${name}", "-n", ns.clone(), "-o", "json"]
+    let text = run_kubectl(program, kubeconfig, ctx.name, args, 15_000_000_000u64)?
+    let d = parse_live_detail(kind, name, ns.clone(), text.clone(), now_ns)?
+    if kind == "Pod" && !d.containers.is_empty() {
+        let m_args: Vec<str> = ["get", "--raw", "/apis/metrics.k8s.io/v1beta1/namespaces/${ns}/pods/${name}".clone()]
+        let metrics_result = run_kubectl(program, kubeconfig, ctx.name, m_args, 8_000_000_000u64)
+        if metrics_result is .Ok(mtext) {
+            d.containers = apply_container_metrics(move d.containers, mtext)
+        }
+    }
+    if kind == "Deployment" || kind == "StatefulSet" || kind == "DaemonSet" || kind == "Job" || kind == "CronJob" {
+        let s_args: Vec<str> = ["get", "services,ingresses,configmaps,persistentvolumeclaims", "-n", ns.clone(), "-o", "json"]
+        let svc_result = run_kubectl(program, kubeconfig, ctx.name, s_args, 12_000_000_000u64)
+        if svc_result is .Ok(stext) {
+            let (services, ingresses, config_maps, pvcs) = parse_related_resources(stext, text, ns, d.selector.clone())
+            d.services = move services
+            d.ingresses = move ingresses
+            d.config_maps = move config_maps
+            d.pvcs = move pvcs
+        }
+    }
+    .Ok(d)
+}
+
+fn label_selector_string(selector: Vec<(str, str)>) -> str {
+    let out = ""
+    let i = 0u64
+    while i < selector.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${selector[i].0}=${selector[i].1}")
+        i += 1u64
+    }
+    out
+}
+
+pub fn fetch_logs_live(
+    program: str,
+    kubeconfig: str,
+    ctx: KubeContext,
+    kind: str,
+    name: str,
+    ns: str,
+    selector: Vec<(str, str)>,
+    pod: str,
+    tail: u64,
+) -> Result<Vec<str>, str> needs { std.sys.Process } {
+    let args = logs_job_args(kind.clone(), name.clone(), ns.clone(), selector, pod, tail)
+    let text = run_kubectl(program, kubeconfig, ctx.name, args, 20_000_000_000u64)?
+    .Ok(parse_log_lines(text))
+}
+
+pub fn parse_events(text: str, kind: str, name: str, now_ns: i64) -> Vec<EventInfo> {
+    let out: Vec<EventInfo> = []
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let items = match cursor_field(root, "items") {
+        .Some(x) => x,
+        .None => return out
+    }
+    let it = items
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        match next {
+            .Some(el) => {
+                let involved = cursor_field(el, "involvedObject")
+                if involved is .Some(obj) && cursor_str_or(obj, "kind", "") == kind && cursor_str_or(obj, "name", "") == name {
+                    let etype = cursor_str_or(el, "type", "Normal")
+                    let reason = cursor_str_or(el, "reason", "")
+                    let message = cursor_str_or(el, "message", "")
+                    let count = std.num.max(cursor_u64_or(el, "count", 1u64), 1u64)
+                    let source = if cursor_field(el, "source") is .Some(src) {
+                        let comp = cursor_str_or(src, "component", "")
+                        let host = cursor_str_or(src, "host", "")
+                        if !host.is_empty() && !comp.is_empty() { "${comp} · ${host}" } else if !comp.is_empty() { comp } else { host }
+                    } else {
+                        cursor_str_or(el, "reportingComponent", "")
+                    }
+                    let stamp = if cursor_str_or(el, "lastTimestamp", "") != "" {
+                        cursor_str_or(el, "lastTimestamp", "")
+                    } else if cursor_str_or(el, "eventTime", "") != "" {
+                        cursor_str_or(el, "eventTime", "")
+                    } else if cursor_field(el, "series") is .Some(series) {
+                        cursor_str_or(series, "lastObservedTime", "")
+                    } else {
+                        cursor_str_or(el, "metadata", "")
+                    }
+                    let age_text = human_age(stamp, now_ns)
+                    if age_text == "—" {
+                        if cursor_field(el, "metadata") is .Some(md) {
+                            age_text = human_age(cursor_str_or(md, "creationTimestamp", ""), now_ns)
+                        }
+                    }
+                    out.push(EventInfo { kind: etype, reason, message, age: age_text, count, source })
+                }
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+pub fn fetch_events_live(program: str, kubeconfig: str, ctx: KubeContext, kind: str, name: str, ns: str, now_ns: i64) -> Result<Vec<EventInfo>, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["get", "events", "-n", ns.clone(), "-o", "json"]
+    let text = run_kubectl(program, kubeconfig, ctx.name, args, 15_000_000_000u64)?
+    .Ok(parse_events(text, kind, name, now_ns))
+}
+
+pub fn fetch_yaml_live(program: str, kubeconfig: str, ctx: KubeContext, kind: str, name: str, ns: str) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["get", "${resource_arg(kind)}/${name}".clone(), "-n", ns.clone(), "-o", "yaml"]
+    run_kubectl(program, kubeconfig, ctx.name, args, 15_000_000_000u64)
+}
+
+// ---------------------------------------------------------------------------
+// Terminal helpers for shells and kubectl edit
+
+fn shell_quote(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
+pub fn pod_shell_command(program: str, kubeconfig: str, ctx: str, pod: str, ns: str) -> str {
+    "${shell_quote(program)} --kubeconfig ${shell_quote(kubeconfig)} --context ${shell_quote(ctx)} exec -it ${shell_quote(pod)} -n ${shell_quote(ns)} -- sh"
+}
+
+pub fn edit_yaml_command(program: str, kubeconfig: str, ctx: str, kind: str, name: str, ns: str) -> str {
+    "${shell_quote(program)} --kubeconfig ${shell_quote(kubeconfig)} --context ${shell_quote(ctx)} edit ${shell_quote("${resource_arg(kind)}/${name}")} -n ${shell_quote(ns)}"
+}
+
+fn run_plain(program: str, args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, 8_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't run ${program}.")
+    }
+    if exit_ok(out) {
+        .Ok(())
+    } else {
+        let msg = clip_error(if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() })
+        .Err(if msg.is_empty() { "Couldn't open Terminal." } else { msg })
+    }
+}
+
+pub fn copy_to_clipboard(text: str, suffix: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = live_jobs_dir()
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't create the clipboard temp folder.")
+    }
+    let path = "${dir}/clipboard-${suffix}.txt"
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't stage text for the clipboard.")
+    }
+    let result = run_plain("/bin/sh", ["-c", "/usr/bin/pbcopy < ${shell_quote(path)}"])
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    match result {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("The system clipboard command failed.")
+    }
+}
+
+pub fn open_in_terminal(command: str, suffix: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let settings = settings_file_path()
+    let base_dir = std.path.parent(settings) catch { NotFound {} => return .Err("Couldn't resolve the settings folder.") }
+    let scripts_dir = "${base_dir}/shells"
+    std.sys.Fs.make_dir_all(scripts_dir) catch { std.sys.IoError { .. } => return .Err("Couldn't create the shell scripts folder.") }
+    let path = "${scripts_dir}/plexus-${suffix}.command"
+    let script = "#!/bin/zsh\n${command}\necho\necho \"[Plexus] Command finished. You can close this window.\"\n"
+    std.sys.write_text(path, script) catch { std.sys.IoError { .. } => return .Err("Couldn't write the terminal script.") }
+    run_plain("/bin/chmod", ["700", path.clone()])?
+    run_plain("/usr/bin/open", ["-a", "Terminal", path])
+}
+
+// ---------------------------------------------------------------------------
+// Settings persistence
+
+pub fn settings_path_in(dir: str) -> str {
+    if dir.ends_with("/") {
+        "${dir}settings.json"
+    } else {
+        "${dir}/settings.json"
+    }
+}
+
+/// Resolves the bundled OpenMono Regular font file, or falls back to the
+/// installed "OpenMono" family name (and then the system mono face).
+/// Font file beside a packaged macOS executable's `Contents/Resources` folder.
+pub fn bundled_openmono_path(exe: str) -> str {
+    if exe.is_empty() { return "" }
+    let macos = std.path.parent(exe) ?? ""
+    if macos.is_empty() { return "" }
+    let contents = std.path.parent(macos) ?? ""
+    if contents.is_empty() { return "" }
+    std.path.join(std.path.join(contents, "Resources"), "OpenMono-Regular.ttf")
+}
+
+pub fn openmono_font_spec() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("PLEXUS_MONO_FONT") is .Some(p) {
+        return p
+    }
+    let bundled = bundled_openmono_path(std.sys.Process.self_path() ?? "")
+    if !bundled.is_empty() && (std.sys.Fs.exists(bundled) catch { std.sys.IoError { .. } => false }) {
+        return bundled
+    }
+    let candidates: [str; 3] = [
+        "assets/fonts/OpenMono-Regular.ttf",
+        "../assets/fonts/OpenMono-Regular.ttf",
+        "../../assets/fonts/OpenMono-Regular.ttf",
+    ]
+    let i = 0u64
+    while i < candidates.len() {
+        if std.sys.Fs.exists(candidates[i]) catch { std.sys.IoError { .. } => false } {
+            return candidates[i].clone()
+        }
+        i += 1u64
+    }
+    "OpenMono"
+}
+
+pub fn settings_file_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PLEXUS_SETTINGS_DIR") is .Some(dir) {
+        return settings_path_in(dir)
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.is_empty() {
+        return settings_path_in(".plexus")
+    }
+    settings_path_in("${home}/Library/Application Support/Plexus")
+}
+
+pub fn default_col_widths() -> Vec<f32> {
+    let out: Vec<f32> = []
+    out.push(0.25f32)
+    out.push(0.11f32)
+    out.push(0.20f32)
+    out.push(0.06f32)
+    out.push(0.125f32)
+    out.push(0.125f32)
+    out.push(0.13f32)
+    out
+}
+
+pub fn normalize_col_widths(input: Vec<f32>) -> Vec<f32> {
+    if input.len() != 7u64 {
+        return default_col_widths()
+    }
+    let sum = 0.0f32
+    let i = 0u64
+    while i < 7u64 {
+        let v = input[i]
+        if !std.f32.is_finite(v) || v <= 0.0 {
+            return default_col_widths()
+        }
+        sum += v
+        i += 1u64
+    }
+    if !(sum > 0.0001) {
+        return default_col_widths()
+    }
+    let out: Vec<f32> = []
+    let j = 0u64
+    while j < 7u64 {
+        out.push(input[j] / sum)
+        j += 1u64
+    }
+    out
+}
+
+fn clamp_zoom_milli(z: u64) -> u64 {
+    if z < 750u64 { 750u64 } else if z > 1600u64 { 1600u64 } else { z }
+}
+
+fn clamp_window_dim(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0 {
+        return fallback
+    }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn sanitize_settings(move p: PersistedSettings) -> PersistedSettings {
+    let out = p
+    out.zoom_milli = clamp_zoom_milli(out.zoom_milli)
+    out.window_w = clamp_window_dim(out.window_w, 1480.0, 900.0, 6000.0)
+    out.window_h = clamp_window_dim(out.window_h, 1000.0, 600.0, 4000.0)
+    out.col_widths = normalize_col_widths(out.col_widths)
+    out
+}
+
+pub fn parse_persisted_settings(text: str) -> Option<PersistedSettings> {
+    let parsed = try { std.json.decode<PersistedSettings>(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(sanitize_settings(parsed))
+}
+
+fn read_persisted_file(path: str) -> Option<PersistedSettings> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None
+    }
+    parse_persisted_settings(text)
+}
+
+pub fn load_persisted_settings() -> PersistedSettings needs { std.sys.Fs, std.sys.Env } {
+    let path = settings_file_path()
+    match read_persisted_file(path) {
+        .Some(x) => x,
+        .None => sanitize_settings(PersistedSettings {})
+    }
+}
+
+fn write_persisted(path: str, move cfg: PersistedSettings) -> Result<(), str> needs { std.sys.Fs } {
+    let clean = sanitize_settings(cfg)
+    let json = std.json.encode(clean)
+    let dir = std.path.parent(path) catch { std.NotFound { .. } => return .Err("Invalid settings path.") }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .Err("Couldn't create the settings folder.") }
+    std.sys.write_text(path, json) catch { std.sys.IoError { .. } => return .Err("Couldn't save settings.") }
+    .Ok(())
+}
+
+pub fn save_settings(kubeconfig: str, ctx: str, zoom_milli: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let cfg = load_persisted_settings()
+    cfg.kubeconfig = kubeconfig.clone()
+    cfg.context = ctx.clone()
+    cfg.zoom_milli = clamp_zoom_milli(zoom_milli)
+    write_persisted(settings_file_path(), cfg)
+}
+
+pub fn save_zoom_milli(zoom_milli: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let cfg = load_persisted_settings()
+    cfg.zoom_milli = clamp_zoom_milli(zoom_milli)
+    write_persisted(settings_file_path(), cfg)
+}
+
+pub fn save_window_size(w: f32, h: f32) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let cfg = load_persisted_settings()
+    cfg.window_w = clamp_window_dim(w, 1480.0, 900.0, 6000.0)
+    cfg.window_h = clamp_window_dim(h, 1000.0, 600.0, 4000.0)
+    write_persisted(settings_file_path(), cfg)
+}
+
+pub fn save_col_widths(widths: Vec<f32>) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let cfg = load_persisted_settings()
+    cfg.col_widths = normalize_col_widths(widths)
+    write_persisted(settings_file_path(), cfg)
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("HOME") ?? ""
+}
+
+pub fn default_kubeconfig_dir() -> str needs { std.sys.Env } {
+    let home = home_dir()
+    if home.is_empty() { "." } else { "${home}/.kube" }
+}

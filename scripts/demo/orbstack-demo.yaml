@@ -1,0 +1,225 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: data
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: web
+  namespace: shop
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+  namespace: shop
+data:
+  APP_ENV: staging
+  APP_NAME: Plexus Demo Store
+  FEATURE_FLAGS: "checkout_v2,recommendations"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+  annotations:
+    deployment.kubernetes.io/revision: "120"
+    meta.helm.sh/release-name: web
+    meta.helm.sh/release-namespace: shop
+  labels:
+    app: web
+    app.kubernetes.io/name: web
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+        app.kubernetes.io/name: web
+      annotations:
+        checksum/config: "589aed881e137a2c9173ab2f1b8d8f27bf6b8609381c1618a574594235c6607b"
+    spec:
+      serviceAccountName: web
+      containers:
+        - name: web
+          image: nginx:1.27-alpine
+          ports:
+            - name: http
+              containerPort: 80
+          envFrom:
+            - configMapRef:
+                name: web-config
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: shop
+spec:
+  type: ClusterIP
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+  namespace: shop
+spec:
+  rules:
+    - host: shop.example.test
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  name: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broken
+  namespace: shop
+  annotations:
+    deployment.kubernetes.io/revision: "120"
+    meta.helm.sh/release-name: broken
+    meta.helm.sh/release-namespace: shop
+  labels:
+    app: broken
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: broken
+  template:
+    metadata:
+      labels:
+        app: broken
+    spec:
+      containers:
+        - name: broken
+          image: busybox:1.36
+          command: ["/bin/sh", "-c"]
+          args: ["echo simulated crash; exit 1"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly
+  namespace: shop
+  labels:
+    app: nightly
+spec:
+  schedule: "0 2 * * *"
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: nightly
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: nightly
+              image: busybox:1.36
+              command: ["/bin/sh", "-c"]
+              args: ["date; echo nightly maintenance complete"]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-ok
+  namespace: shop
+  labels:
+    app: migrate-ok
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: migrate-ok
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: busybox:1.36
+          command: ["/bin/sh", "-c"]
+          args: ["echo applying database migrations; echo migration complete"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: data
+spec:
+  type: ClusterIP
+  selector:
+    app: db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  namespace: data
+  labels:
+    app: db
+spec:
+  serviceName: db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: db
+  template:
+    metadata:
+      labels:
+        app: db
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_PASSWORD
+              value: plexus-demo
+            - name: POSTGRES_DB
+              value: shop
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi

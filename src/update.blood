@@ -1,0 +1,365 @@
+/// GitHub release update checking, version comparison, background update work and in-place
+/// installation for the packaged Plexus macOS app.
+namespace plexus
+
+/// Latest-release payload fields we need from GitHub's `/releases/latest` response.
+@derive(std.Json)
+pub struct UpdateAsset {
+    pub name: str = ""
+    pub browser_download_url: str = ""
+}
+
+@derive(std.Json)
+pub struct UpdateRelease {
+    pub tag_name: str = ""
+    pub html_url: str = ""
+    pub assets: Vec<UpdateAsset> = []
+}
+
+pub const UPDATE_REPO: str = "vblinden/plexus"
+pub const UPDATE_API_URL: str = "https://api.github.com/repos/vblinden/plexus/releases/latest"
+pub const UPDATE_ASSET_MACOS: str = "Plexus.app.zip"
+
+/// How often the UI collects finished background update work while checking or installing.
+pub const UPDATE_POLL_MS: i64 = 150i64
+/// An automatic update check that has not answered after this long is treated as failed.
+pub const UPDATE_CHECK_TIMEOUT_NS: i64 = 15_000_000_000i64
+/// Re-check GitHub every six hours while Plexus stays open.
+pub const UPDATE_RECHECK_MS: i64 = 21_600_000i64
+
+/// Strips whitespace and an optional leading `v`/`V` from a tag like `v0.2.1`.
+pub fn normalize_version(v: str) -> str {
+    let t = v.trim()
+    if t.len() > 0u64 && (t.byte(0u64) == 118u8 || t.byte(0u64) == 86u8) {
+        t[1u64..t.len()].clone()
+    } else {
+        t.clone()
+    }
+}
+
+/// Parses the first three dot-separated numeric components (`0.2.1` -> [0, 2, 1]).
+/// Missing components and trailing pre-release/build suffixes become zero.
+pub fn version_numbers(v: str) -> Vec<u64> {
+    let norm = normalize_version(v)
+    let parts: Vec<str> = []
+    for part in norm.split(".") {
+        parts.push(part.clone())
+    }
+    let out: Vec<u64> = []
+    for i in 0..3u64 {
+        let raw = if i < parts.len() { parts[i] } else { "" }
+        let digits: str = ""
+        for j in 0..raw.len() {
+            let b = raw.byte(j)
+            if b >= 48u8 && b <= 57u8 {
+                digits.push(raw[j..j + 1u64])
+            } else {
+                break
+            }
+        }
+        let n: u64 = if digits.len() > 0u64 {
+            try { std.text.parse_u64(digits)? } catch { err => { let _ = err; 0u64 } }
+        } else { 0u64 }
+        out.push(n)
+    }
+    out
+}
+
+/// True when semantic version `latest` is strictly newer than `current`.
+pub fn is_newer_version(latest: str, current: str) -> bool {
+    let a = version_numbers(latest)
+    let b = version_numbers(current)
+    for i in 0..3u64 {
+        if a[i] > b[i] { return true }
+        if a[i] < b[i] { return false }
+    }
+    false
+}
+
+/// Packaged update archive published for this release.
+pub fn update_asset_name() -> str {
+    UPDATE_ASSET_MACOS
+}
+
+/// Picks the packaged update archive for `preferred` from a GitHub release's assets, falling
+/// back to any other zip archive when the expected name is missing.
+pub fn pick_update_asset_named(rel: UpdateRelease, preferred: str) -> str {
+    for a in rel.assets {
+        if a.name == preferred && a.browser_download_url.len() > 0u64 { return a.browser_download_url.clone() }
+    }
+    for a in rel.assets {
+        let is_archive = a.name.ends_with(".zip")
+        let is_known_other = a.name == UPDATE_ASSET_MACOS
+        if is_archive && !is_known_other && a.browser_download_url.len() > 0u64 { return a.browser_download_url.clone() }
+    }
+    ""
+}
+
+/// Picks the packaged update archive for the current platform from a GitHub release.
+pub fn pick_update_asset(rel: UpdateRelease) -> str {
+    pick_update_asset_named(rel, update_asset_name())
+}
+
+/// Fetches the latest published GitHub release. Returns a short human-readable error on failure.
+pub fn fetch_latest_release() -> Result<UpdateRelease, str> needs { http.Client } {
+    let request = http.ClientRequest.get(UPDATE_API_URL)
+    let with_accept = try { Result<http.ClientRequest, http.InvalidHeader>.Ok(request.with_header("Accept", "application/vnd.github+json")?) } catch { err => Result<http.ClientRequest, http.InvalidHeader>.Err(err) }
+    let req = match with_accept {
+        .Ok(r) => r,
+        .Err(_) => return Result<UpdateRelease, str>.Err("Could not build the update request."),
+    }
+    let with_ua = try { Result<http.ClientRequest, http.InvalidHeader>.Ok(req.with_header("User-Agent", "Plexus/${APP_VERSION}")?) } catch { err => Result<http.ClientRequest, http.InvalidHeader>.Err(err) }
+    let req2 = match with_ua {
+        .Ok(r) => r,
+        .Err(_) => return Result<UpdateRelease, str>.Err("Could not build the update request."),
+    }
+    let req3 = req2.with_timeout(http.ClientTimeout { connect_ms: 4_000, headers_ms: 6_000, total_ms: 10_000, idle_ms: 6_000 }).with_max_response_bytes(512_000u64)
+    let resp = http.Client.execute(req3) catch { err => { let _ = err; return Result<UpdateRelease, str>.Err("Could not reach GitHub.") } }
+    if resp.status == 404u16 {
+        return Result<UpdateRelease, str>.Err("No GitHub release has been published yet.")
+    }
+    if resp.status != 200u16 {
+        return Result<UpdateRelease, str>.Err("GitHub answered ${resp.status}.")
+    }
+    let rel: UpdateRelease = std.json.decode_bytes<UpdateRelease>(resp.body.view_of()) catch { err => { let _ = err; return Result<UpdateRelease, str>.Err("Could not read GitHub's response.") } }
+    if rel.tag_name.len() == 0u64 {
+        return Result<UpdateRelease, str>.Err("GitHub returned no release tag.")
+    }
+    Result<UpdateRelease, str>.Ok(move rel)
+}
+
+// ---------------------------------------------------------------------------
+// In-place app installation (macOS bundle)
+
+/// Matches the packaged app executable path to its `.app` bundle root.
+pub fn update_bundle_path(exe: str) -> Option<str> {
+    let suffix = "/Contents/MacOS/plexus"
+    if exe.ends_with(suffix) {
+        let cut = exe.len() - suffix.len()
+        return .Some(exe[0..cut].clone())
+    }
+    .None
+}
+
+/// Temporary folder used to unpack and prepare an update before swapping the app bundle.
+pub fn update_dir() -> str needs { std.sys.Env } {
+    let settings = settings_file_path()
+    let base = std.path.parent(settings) catch { std.NotFound { .. } => ".plexus" }
+    "${base}/update"
+}
+
+priv fn run_tool(program: str, move args: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in move args { cmd.args.push(a) }
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.Process.run_status(cmd) catch { err => { let _ = err; return false } }
+    exit_ok(out)
+}
+
+priv fn spawn_detached_checked(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in move args { cmd.args.push(a) }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { err => { let _ = err; return false } }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_pid) => true
+        .Err(detach) => {
+            let std.sys.IoDetachError { child, error } = detach
+            let _ = error
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
+}
+
+/// Downloads `Plexus.app.zip`, unpacks it and launches a detached helper that waits for this
+/// process to exit, swaps the bundle, and reopens the new version.
+priv fn run_update_install_macos(url: str, exe: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let bundle = match update_bundle_path(exe) {
+        .Some(b) => b,
+        .None => return Result<str, str>.Err("Updates can only be installed from the packaged Plexus.app."),
+    }
+    let zip = std.path.join(root, UPDATE_ASSET_MACOS)
+    let extract = std.path.join(root, "extract")
+    let fresh = std.path.join(extract, "Plexus.app")
+    let script = std.path.join(root, "apply.sh")
+    std.sys.Fs.make_dir_all(root) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    let _ = run_tool("/bin/rm", ["-rf", root.clone()], 30_000_000_000u64)
+    std.sys.Fs.make_dir_all(extract) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    if !run_tool("/usr/bin/curl", ["-fsSL", "--max-time", "180", "-o", zip.clone(), url.clone()], 200_000_000_000u64) {
+        return Result<str, str>.Err("Update download failed. Check your connection and try again.")
+    }
+    if !run_tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), extract.clone()], 90_000_000_000u64) {
+        return Result<str, str>.Err("Could not unpack the downloaded update.")
+    }
+    let fresh_bin = std.path.join(std.path.join(std.path.join(fresh, "Contents"), "MacOS"), "plexus")
+    if !(std.sys.Fs.exists(fresh_bin) ?? false) {
+        return Result<str, str>.Err("The downloaded update did not contain Plexus.app.")
+    }
+    let _ = run_tool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", fresh.clone()], 30_000_000_000u64)
+    let script_text = "#!/bin/sh\nset -eu\npid=$$1\nbundle=$$2\nnewapp=$$3\nwhile kill -0 \"$$pid\" 2>/dev/null; do sleep 0.1; done\nrm -rf \"$$bundle.old\" \"$$bundle.new\"\nif [ -d \"$$bundle\" ]; then mv \"$$bundle\" \"$$bundle.old\"; fi\nif /usr/bin/ditto \"$$newapp\" \"$$bundle.new\" && mv \"$$bundle.new\" \"$$bundle\"; then\n  rm -rf \"$$bundle.old\"\n  /usr/bin/xattr -dr com.apple.quarantine \"$$bundle\" 2>/dev/null || true\n  /usr/bin/open \"$$bundle\"\nelse\n  rm -rf \"$$bundle.new\"\n  if [ -d \"$$bundle.old\" ]; then mv \"$$bundle.old\" \"$$bundle\"; fi\n  exit 1\nfi\n"
+    std.sys.write_text(script, script_text) catch { err => { let _ = err; return Result<str, str>.Err("Could not write the update helper.") } }
+    let pid = std.sys.Process.pid()
+    let args: Vec<str> = [script.clone(), "${pid}", bundle.clone(), fresh.clone()]
+    if !spawn_detached_checked("/bin/sh", move args) {
+        return Result<str, str>.Err("Could not start the update helper.")
+    }
+    Result<str, str>.Ok("restarting")
+}
+
+/// Downloads the release archive into `root`, unpacks it and starts the restart helper.
+/// Worker-safe (no `std.sys.Env`); callers on the UI thread pass `update_dir()`.
+pub fn run_update_install_in(url: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if url.len() == 0u64 { return Result<str, str>.Err("No update download URL.") }
+    if std.os.target_os() == 0u8 || std.os.target_os() == 2u8 {
+        return Result<str, str>.Err("Plexus updates are available for macOS only.")
+    }
+    let exe = std.sys.Process.self_path() catch { err => { let _ = err; return Result<str, str>.Err("Could not locate the running app.") } }
+    run_update_install_macos(url, exe, root)
+}
+
+// ---------------------------------------------------------------------------
+// Background worker service
+
+pub struct UpdateOutcome {
+    /// 0 = release check, 1 = update install.
+    pub kind: u64 = 0
+    pub version: str = ""
+    pub url: str = ""
+    pub page_url: str = ""
+    pub error: str = ""
+}
+
+pub struct UpdateCmd {
+    pub kind: u64 = 0
+    pub url: str = ""
+    pub root: str = ""
+}
+
+priv struct UpdateSlot {
+    outcomes: std.VecDeque<UpdateOutcome> = std.VecDeque.new()
+}
+
+pub struct UpdateInner {
+    tx: std.sync.Sink<UpdateCmd>
+    slot: std.sync.Shared<std.sync.Mutex<UpdateSlot>>
+}
+
+/// GitHub release checking and update installation off the UI thread.
+pub service UpdateWorker {
+    /// Queues a latest-release check.
+    fn check() -> ()
+    /// Queues a download/unpack/restart-helper job for `url` under `root`.
+    fn install(url: str, root: str) -> ()
+    /// Takes the next finished outcome, if one has landed.
+    fn poll() -> Option<UpdateOutcome>
+    /// Closes the command channel so the worker loop exits.
+    fn close() -> ()
+}
+
+/// Creates the update command channel's two ends.
+pub fn make_update_channels() -> (std.sync.Sink<UpdateCmd>, std.sync.Channel<UpdateCmd>) {
+    let ch = std.sync.Channel.new<UpdateCmd>(16u64)
+    let tx = ch.sink()
+    (tx, ch)
+}
+
+/// Bundles the command sender and shared outcome slot.
+pub fn make_update_inner(move tx: std.sync.Sink<UpdateCmd>) -> std.sync.Shared<UpdateInner> {
+    let slot = std.sync.Shared.new_mutex<UpdateSlot>(UpdateSlot {})
+    std.sync.Shared.new(UpdateInner { tx: move tx, slot })
+}
+
+priv fn update_slot_of(inner: std.sync.Shared<UpdateInner>) -> std.sync.Shared<std.sync.Mutex<UpdateSlot>> {
+    std.sync.Shared.with<UpdateInner, std.sync.Shared<std.sync.Mutex<UpdateSlot>>>(inner) { inn => inn.slot.share() }
+}
+
+priv fn update_tx_of(inner: std.sync.Shared<UpdateInner>) -> std.sync.Sink<UpdateCmd> {
+    std.sync.Shared.with<UpdateInner, std.sync.Sink<UpdateCmd>>(inner, |inn: UpdateInner| -> std.sync.Sink<UpdateCmd> { std.sync.Sink.share(inn.tx) })
+}
+
+priv fn update_queue_check(inner: std.sync.Shared<UpdateInner>) {
+    let tx = update_tx_of(inner)
+    let sent = tx.try_send(UpdateCmd { kind: 0u64 })
+    std.sync.Sink.release(move tx)
+    match sent {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn update_queue_install(inner: std.sync.Shared<UpdateInner>, url: str, root: str) {
+    let tx = update_tx_of(inner)
+    let sent = tx.try_send(UpdateCmd { kind: 1u64, url: url.clone(), root: root.clone() })
+    std.sync.Sink.release(move tx)
+    match sent {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+/// The real background worker used by the desktop app.
+pub layer UpdateWorker.Live(inner: std.sync.Shared<UpdateInner>): UpdateWorker needs { std.tasks.Tasks } {
+    fn check() -> () {
+        update_queue_check(inner)
+    }
+
+    fn install(url: str, root: str) -> () {
+        update_queue_install(inner, url, root)
+    }
+
+    fn poll() -> Option<UpdateOutcome> {
+        let slot = update_slot_of(inner)
+        let outcome = std.sync.Shared.with_mutex<UpdateSlot, Option<UpdateOutcome>>(slot, |mut s: UpdateSlot| -> Option<UpdateOutcome> { s.outcomes.pop_front() })
+        std.sync.Shared.release_mutex(move slot)
+        outcome
+    }
+
+    fn close() -> () {
+        let tx = update_tx_of(inner)
+        std.sync.Sink.close(tx)
+        std.sync.Sink.release(move tx)
+    }
+}
+
+/// Long-lived worker loop forked in `main`: checks GitHub and prepares/installs updates without
+/// blocking the UI thread.
+pub fn update_worker_loop(rx: std.sync.Channel<UpdateCmd>, move inner: std.sync.Shared<UpdateInner>) needs { http.Client, std.sys.Fs, std.sys.Process } {
+    let slot = update_slot_of(inner)
+    let alive = true
+    while alive {
+        let cmd = try { rx.recv()? } catch { std.sync.ChannelClosed { .. } => { alive = false; UpdateCmd {} } }
+        if alive {
+            if cmd.kind == 0u64 {
+                let outcome = match fetch_latest_release() {
+                    .Ok(rel) => {
+                        let version = normalize_version(rel.tag_name)
+                        let page = rel.html_url.clone()
+                        let url = pick_update_asset(rel)
+                        UpdateOutcome { kind: 0u64, version, url, page_url: page }
+                    }
+                    .Err(msg) => UpdateOutcome { kind: 0u64, error: msg },
+                }
+                std.sync.Shared.with_mutex<UpdateSlot, ()>(slot, |mut s: UpdateSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 1u64 {
+                let outcome = match run_update_install_in(cmd.url, cmd.root) {
+                    .Ok(_) => UpdateOutcome { kind: 1u64 },
+                    .Err(msg) => UpdateOutcome { kind: 1u64, error: msg },
+                }
+                std.sync.Shared.with_mutex<UpdateSlot, ()>(slot, |mut s: UpdateSlot| -> () { s.outcomes.push_back(move outcome) })
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move slot)
+    std.sync.Shared.release_with(move inner) { move v =>
+        std.sync.Sink.release(move v.tx)
+        std.sync.Shared.release_mutex(move v.slot)
+    }
+}

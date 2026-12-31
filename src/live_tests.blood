@@ -1,0 +1,629 @@
+/// Unit tests for the live Kubernetes adapter's pure parsing, metrics, and settings code.
+namespace plexus
+
+const NOW_RFC3339: str = "2026-12-30T12:00:00Z"
+
+fn test_now() -> i64 {
+    let stamp = std.time.parse_rfc3339(NOW_RFC3339) catch { std.Malformed { .. } => std.time.Timestamp { ns: 0i64 } }
+    stamp.ns
+}
+
+test "cpu and memory quantities parse across Kubernetes suffixes" {
+    assert (parse_cpu_millis("250m") - 250.0).abs() < 0.001
+    assert (parse_cpu_millis("100000000n") - 100.0).abs() < 0.001
+    assert (parse_cpu_millis("1") - 1_000.0).abs() < 0.001
+    assert (parse_cpu_millis("1500u") - 1.5).abs() < 0.001
+    assert parse_cpu_millis("0") == 0.0
+
+    assert (parse_mem_mib("512Mi") - 512.0).abs() < 0.001
+    assert (parse_mem_mib("1Gi") - 1_024.0).abs() < 0.001
+    assert (parse_mem_mib("1048576") - 1.0).abs() < 0.001
+    assert (parse_mem_mib("100Ki") - 0.09765625).abs() < 0.001
+    assert (parse_mem_mib("129e6") - 123.02365).abs() < 0.01
+    assert (parse_mem_mib("1G") - 953.674).abs() < 0.1
+    assert (parse_mem_mib("1.5Gi") - 1_536.0).abs() < 0.001
+}
+
+test "cpu and memory formatters produce compact display values" {
+    assert format_cpu_millis(0.0) == "0.00m"
+    assert format_cpu_millis(34.0) == "34.00m"
+    assert format_cpu_millis(12.345) == "12.35m"
+    assert format_cpu_millis(1_250.0) == "1.25"
+    assert format_mem_mib(0.0) == "0.00Mi"
+    assert format_mem_mib(384.0) == "384.00Mi"
+    assert format_mem_mib(1_536.0) == "1.50Gi"
+}
+
+test "age display is rounded to the largest useful unit" {
+    let now = test_now()
+    assert human_age("2026-12-30T12:00:00Z", now) == "0s"
+    assert human_age("2026-12-30T11:59:30Z", now) == "30s"
+    assert human_age("2026-12-30T11:30:00Z", now) == "30m"
+    assert human_age("2026-12-30T07:00:00Z", now) == "5h"
+    assert human_age("2026-12-20T12:00:00Z", now) == "10d"
+    assert human_age("2024-12-30T12:00:00Z", now) == "2y"
+    assert human_age("", now) == "—"
+    assert human_age("not-a-time", now) == "—"
+}
+
+test "kubeconfig context parsing maps clusters, servers, current context, and namespaces" {
+    let text = r#"{
+        "kind": "Config",
+        "current-context": "kind-dev",
+        "clusters": [
+            {"name": "kind", "cluster": {"server": "https://127.0.0.1:6443"}},
+            {"name": "prod", "cluster": {"server": "https://prod.example.com"}}
+        ],
+        "contexts": [
+            {"name": "kind-dev", "context": {"cluster": "kind", "user": "dev", "namespace": "apps"}},
+            {"name": "prod-eu", "context": {"cluster": "prod", "user": "ops"}}
+        ]
+    }"#
+    let info = match parse_kubeconfig_json(text) { .Ok(i) => i, .Err(_) => { assert false; KubeconfigInfo { contexts: [], current: "" } } }
+    assert info.current == "kind-dev"
+    assert info.contexts.len() == 2u64
+    assert info.contexts[0u64].name == "kind-dev"
+    assert info.contexts[0u64].cluster == "kind"
+    assert info.contexts[0u64].server == "https://127.0.0.1:6443"
+    assert info.contexts[0u64].ns == "apps"
+    assert info.contexts[1u64].name == "prod-eu"
+    assert info.contexts[1u64].server == "https://prod.example.com"
+    assert info.contexts[1u64].ns == "default"
+
+    let broken = match parse_kubeconfig_json("{\"contexts\": []}") { .Ok(i) => i, .Err(_) => KubeconfigInfo { contexts: [], current: "" } }
+    assert broken.contexts.is_empty()
+    let bad = match parse_kubeconfig_json("{not json") { .Ok(i) => i, .Err(_) => KubeconfigInfo { contexts: [], current: "" } }
+    assert bad.contexts.is_empty()
+}
+
+test "resource parsing infers workload, job, cronjob, pod, service, and ingress states" {
+    let text = r#"{
+      "kind": "List",
+      "items": [
+        {"kind":"Deployment","metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"replicas":2,"template":{"spec":{"containers":[{"image":"shop/web:1.0"}]}}},
+         "status":{"readyReplicas":2,"availableReplicas":2,"updatedReplicas":2,
+                   "conditions":[{"type":"Available","status":"True"},{"type":"Progressing","status":"True"}]}},
+        {"kind":"Deployment","metadata":{"name":"broken","namespace":"shop","creationTimestamp":"2026-12-30T11:30:00Z"},
+         "spec":{"replicas":2,"template":{"spec":{"containers":[{"image":"shop/broken:1.0"}]}}},
+         "status":{"readyReplicas":0,"availableReplicas":0,"updatedReplicas":2,
+                   "conditions":[{"type":"Progressing","status":"False","reason":"ProgressDeadlineExceeded"}]}},
+        {"kind":"Deployment","metadata":{"name":"rolling","namespace":"shop","creationTimestamp":"2026-12-30T11:00:00Z"},
+         "spec":{"replicas":3,"template":{"spec":{"containers":[{"image":"shop/rolling:2.0"}]}}},
+         "status":{"readyReplicas":2,"availableReplicas":2,"updatedReplicas":3,
+                   "conditions":[{"type":"Progressing","status":"True","reason":"NewReplicaSetAvailable"}]}},
+        {"kind":"StatefulSet","metadata":{"name":"db","namespace":"data","creationTimestamp":"2026-12-29T12:00:00Z"},
+         "spec":{"replicas":1,"template":{"spec":{"containers":[{"image":"postgres:16"}]}}},
+         "status":{"readyReplicas":1,"updatedReplicas":0,"currentRevision":"db-1","updateRevision":"db-2"}},
+        {"kind":"DaemonSet","metadata":{"name":"agent","namespace":"sys","creationTimestamp":"2026-12-29T12:00:00Z"},
+         "spec":{"template":{"spec":{"containers":[{"image":"agent:1"}]}}},
+         "status":{"desiredNumberScheduled":4,"numberReady":3}},
+        {"kind":"Job","metadata":{"name":"migrate-ok","namespace":"shop","creationTimestamp":"2026-12-30T11:45:00Z"},
+         "spec":{"completions":1,"template":{"spec":{"containers":[{"image":"shop/migrate:1"}]}}},
+         "status":{"succeeded":1,"conditions":[{"type":"Complete","status":"True"}]}},
+        {"kind":"Job","metadata":{"name":"migrate-bad","namespace":"shop","creationTimestamp":"2026-12-30T11:40:00Z"},
+         "spec":{"completions":1,"template":{"spec":{"containers":[{"image":"shop/migrate:2"}]}}},
+         "status":{"failed":3,"conditions":[{"type":"Failed","status":"True","reason":"BackoffLimitExceeded"}]}},
+        {"kind":"CronJob","metadata":{"name":"nightly","namespace":"shop","creationTimestamp":"2026-12-28T12:00:00Z"},
+         "spec":{"schedule":"0 2 * * *","jobTemplate":{"spec":{"template":{"spec":{"containers":[{"image":"shop/nightly:1"}]}}}}},
+         "status":{"active":[{"name":"nightly-1"}]}},
+        {"kind":"CronJob","metadata":{"name":"idle-cron","namespace":"shop","creationTimestamp":"2026-12-28T12:00:00Z"},
+         "spec":{"schedule":"0 3 * * *"},"status":{}},
+        {"kind":"Pod","metadata":{"name":"web-abc-123","namespace":"shop","creationTimestamp":"2026-12-30T11:59:30Z"},
+         "spec":{"nodeName":"node-1","containers":[{"image":"shop/web:1.0"}]},
+         "status":{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":1,"state":{"running":{}}}]}},
+        {"kind":"Pod","metadata":{"name":"web-abc-456","namespace":"shop","creationTimestamp":"2026-12-30T11:50:00Z"},
+         "spec":{"nodeName":"node-2","containers":[{"image":"shop/web:1.0"}]},
+         "status":{"phase":"Running","containerStatuses":[{"ready":false,"restartCount":7,"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}},
+        {"kind":"Service","metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"type":"LoadBalancer"}},
+        {"kind":"Ingress","metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "status":{"loadBalancer":{"ingress":[{"ip":"203.0.113.10"}]}}},
+        {"kind":"ConfigMap","metadata":{"name":"web-config","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"}},
+        {"kind":"Node","metadata":{"name":"node-1"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"2","memory":"4Gi","pods":"110"}}}
+      ]
+    }"#
+    let rs = match parse_workloads(text, test_now()) { .Ok(v) => v, .Err(_) => { assert false; Vec.new<Resource>() } }
+    assert rs.len() == 14u64
+
+    // deployment states
+    assert rs[0u64].kind == "Deployment" && rs[0u64].status_text == "Available" && rs[0u64].status is .Healthy
+    assert rs[0u64].pods == "2/2" && rs[0u64].age == "10d" && rs[0u64].image == "shop/web:1.0" && rs[0u64].is_app
+    assert rs[1u64].status_text == "ProgressDeadlineExceeded" && rs[1u64].status is .Failed && rs[1u64].pods == "0/2"
+    assert rs[2u64].status_text == "Progressing" && rs[2u64].status is .Progressing && rs[2u64].pods == "2/3"
+    assert rs[3u64].status_text == "Updating" && rs[3u64].status is .Progressing && rs[3u64].pods == "1/1"
+    assert rs[4u64].status_text == "Progressing" && rs[4u64].pods == "3/4"
+    assert rs[5u64].status_text == "Complete" && rs[5u64].status is .Healthy && rs[5u64].pods == "1/1"
+    assert rs[6u64].status_text == "BackoffLimitExceeded" && rs[6u64].status is .Failed
+    assert rs[7u64].status_text == "Active" && rs[7u64].status is .Progressing && rs[7u64].pods == "1"
+    assert rs[8u64].status_text == "Scheduled" && rs[8u64].status is .Healthy && rs[8u64].pods == "0"
+    assert rs[9u64].kind == "Pod" && rs[9u64].status_text == "Running" && rs[9u64].restarts == 1u64 && rs[9u64].node == "node-1" && rs[9u64].pods == "1/1"
+    assert rs[10u64].status_text == "CrashLoopBackOff" && rs[10u64].status is .Failed && rs[10u64].restarts == 7u64 && rs[10u64].pods == "0/1"
+    assert rs[11u64].kind == "Service" && rs[11u64].status_text == "LoadBalancer" && !rs[11u64].is_app
+    assert rs[12u64].kind == "Ingress" && rs[12u64].status_text == "Active" && rs[12u64].status is .Healthy
+    assert rs[13u64].kind == "ConfigMap" && rs[13u64].status_text == "Active" && rs[13u64].status is .Neutral
+
+    // Node items are not turned into table rows.
+    let none = visible(rs, ["shop", "sys", "data"], false, std.u64.MAX, "node", true)
+    assert none.is_empty()
+
+    let namespaces = parse_namespaces(text)
+    assert namespaces.is_empty()
+}
+
+test "namespace, node, and metrics parsing extract capacity and usage" {
+    let meta = r#"{
+      "kind":"List",
+      "items":[
+        {"kind":"Namespace","metadata":{"name":"zeta"}},
+        {"kind":"Namespace","metadata":{"name":"alpha"}},
+        {"kind":"Node","metadata":{"name":"n1"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"2","memory":"4Gi","pods":"110"}}},
+        {"kind":"Node","metadata":{"name":"n2"},"status":{"conditions":[{"type":"Ready","status":"False"}],"allocatable":{"cpu":"2500m","memory":"6Gi","pods":"100"}}}
+      ]
+    }"#
+    let nss = parse_namespaces(meta)
+    assert nss.len() == 2u64 && nss[0u64] == "alpha" && nss[1u64] == "zeta"
+    let nodes = parse_nodes(meta)
+    assert nodes.total == 2u64 && nodes.ready == 1u64
+    assert (nodes.alloc_cpu_m - 4_500.0).abs() < 0.01
+    assert (nodes.alloc_mem_mi - 10_240.0).abs() < 0.01
+    assert nodes.alloc_pods == 210u64
+
+    let metrics_text = r#"{
+      "kind":"PodMetricsList",
+      "items":[
+        {"metadata":{"name":"web-abc-123","namespace":"shop"},"containers":[{"name":"web","usage":{"cpu":"100m","memory":"256Mi"}},{"name":"sidecar","usage":{"cpu":"50000000n","memory":"64Mi"}}]},
+        {"metadata":{"name":"web-abc-456","namespace":"shop"},"containers":[{"name":"web","usage":{"cpu":"50m","memory":"128Mi"}}]},
+        {"metadata":{"name":"db-0","namespace":"data"},"containers":[{"name":"db","usage":{"cpu":"200m","memory":"1Gi"}}]}
+      ]
+    }"#
+    let ms = parse_pod_metrics(metrics_text)
+    assert ms.len() == 3u64
+    assert (ms[0u64].cpu_m - 150.0).abs() < 0.01
+    assert (ms[0u64].mem_mi - 320.0).abs() < 0.01
+    assert ms[1u64].name == "web-abc-456" && ms[1u64].ns == "shop"
+    assert (ms[2u64].mem_mi - 1_024.0).abs() < 0.01
+}
+
+test "assemble_snapshot links pod metrics to the longest matching workload and computes summary" {
+    let workloads = r#"{
+      "kind":"List",
+      "items":[
+        {"kind":"Deployment","metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"replicas":2,"template":{"spec":{"containers":[{"image":"shop/web:1.0"}]}}},
+         "status":{"readyReplicas":2,"availableReplicas":2,"updatedReplicas":2}},
+        {"kind":"CronJob","metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"schedule":"* * * * *"},"status":{}},
+        {"kind":"Pod","metadata":{"name":"web-abc-123","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"nodeName":"n1","containers":[{"image":"shop/web:1.0"}]},
+         "status":{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":0}]}},
+        {"kind":"Pod","metadata":{"name":"web-abc-456","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"nodeName":"n2","containers":[{"image":"shop/web:1.0"}]},
+         "status":{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":0}]}},
+        {"kind":"Pod","metadata":{"name":"other-xyz","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"containers":[{"image":"busybox"}]},
+         "status":{"phase":"Succeeded","containerStatuses":[{"ready":false,"restartCount":0}]}}
+      ]
+    }"#
+    let resources = match parse_workloads(workloads, test_now()) { .Ok(v) => v, .Err(_) => { assert false; Vec.new<Resource>() } }
+    let metrics = parse_pod_metrics(r#"{
+      "items":[
+        {"metadata":{"name":"web-abc-123","namespace":"shop"},"containers":[{"name":"web","usage":{"cpu":"100m","memory":"256Mi"}}]},
+        {"metadata":{"name":"web-abc-456","namespace":"shop"},"containers":[{"name":"web","usage":{"cpu":"50m","memory":"128Mi"}}]},
+        {"metadata":{"name":"other-xyz","namespace":"shop"},"containers":[{"name":"c","usage":{"cpu":"10m","memory":"32Mi"}}]}
+      ]
+    }"#)
+    let nodes = NodeSummary { total: 2u64, ready: 2u64, alloc_cpu_m: 2_000.0, alloc_mem_mi: 4_096.0, alloc_pods: 220u64 }
+    let snap = assemble_snapshot(move resources, ["shop"], nodes, metrics, true, "v1.31.4")
+    assert snap.resources.len() == 5u64
+    // Two identical-prefix resources exist; the Deployment name is longer than the CronJob name? Both are "web",
+    // so the earlier inventory entry (Deployment) wins the tie.
+    assert (snap.resources[0u64].cpu_m - 150.0).abs() < 0.01
+    assert (snap.resources[0u64].mem_mi - 384.0).abs() < 0.01
+    assert snap.resources[0u64].cpu_text == "150.00m" && snap.resources[0u64].mem_text == "384.00Mi"
+    assert (snap.resources[0u64].cpu_fill - 0.15).abs() < 0.001
+    assert snap.resources[2u64].kind == "Pod" && snap.resources[2u64].cpu_text == "100.00m"
+    assert snap.resources[4u64].cpu_text == "10.00m"
+    assert snap.namespaces[0u64] == "shop"
+    assert (snap.ns_cpu_m[0u64] - 160.0).abs() < 0.01
+    assert (snap.ns_mem_mi[0u64] - 416.0).abs() < 0.01
+    assert (snap.summary.cpu_frac - 0.08).abs() < 0.001
+    assert (snap.summary.mem_frac - (416.0 / 4096.0)).abs() < 0.001
+    assert snap.summary.pods_used == 2u64
+    assert snap.summary.pods_cap == 220u64
+    assert snap.summary.nodes_ready == 2u64 && snap.summary.nodes_total == 2u64
+    assert snap.summary.metrics_ok && snap.summary.version == "v1.31.4"
+
+    // Without metrics, usage text is zeroed and the summary stays empty.
+    let empty = assemble_snapshot(snap.resources.clone(), ["shop"], nodes, Vec.new(), false, "")
+    assert empty.resources[0u64].cpu_text == "0.00m" && empty.resources[0u64].cpu_detail == "Metrics unavailable"
+    assert !empty.summary.metrics_ok && empty.summary.version == "Kubernetes"
+    assert empty.summary.cpu_frac == 0.0
+}
+
+test "settings JSON round-trips zoom, window size, and column widths with legacy defaults" {
+    let encoded = std.json.encode(PersistedSettings {
+        kubeconfig: "/tmp/kind config"
+        context: "kind-dev"
+        zoom_milli: 1300u64
+        window_w: 1640.0f32
+        window_h: 1120.0f32
+        col_widths: [0.3f32, 0.12f32, 0.18f32, 0.07f32, 0.11f32, 0.1f32, 0.12f32]
+    })
+    let parsed = parse_persisted_settings(encoded) ?? PersistedSettings {}
+    assert parsed.kubeconfig == "/tmp/kind config" && parsed.context == "kind-dev" && parsed.zoom_milli == 1300u64
+    assert (parsed.window_w - 1640.0).abs() < 0.001 && (parsed.window_h - 1120.0).abs() < 0.001
+    assert parsed.col_widths.len() == 7u64 && (parsed.col_widths[0u64] - 0.3).abs() < 0.001
+    assert parse_persisted_settings("not json").is_none()
+
+    let old = parse_persisted_settings("{\"kubeconfig\":\"/tmp/old\",\"context\":\"ctx\"}") ?? PersistedSettings {}
+    assert old.kubeconfig == "/tmp/old" && old.zoom_milli == 1000u64
+    assert (old.window_w - 1480.0).abs() < 0.001 && (old.window_h - 1000.0).abs() < 0.001
+    assert old.col_widths.len() == 7u64 && (old.col_widths[0u64] - 0.25).abs() < 0.001
+
+    let clamped = parse_persisted_settings("{\"kubeconfig\":\"/k\",\"context\":\"c\",\"window_w\":50,\"window_h\":99999,\"col_widths\":[1,2,3]}") ?? PersistedSettings {}
+    assert (clamped.window_w - 900.0).abs() < 0.001 && (clamped.window_h - 4000.0).abs() < 0.001
+    assert clamped.col_widths.len() == 7u64 && (clamped.col_widths[0u64] - 0.25).abs() < 0.001
+}
+
+test "window size and column widths persist across other settings updates" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-window-test")
+        let initial = load_persisted_settings()
+        assert initial.zoom_milli == 1000u64 && (initial.window_w - 1480.0).abs() < 0.001
+        assert save_window_size(1710.0f32, 1180.0f32).is_ok()
+        let after_win = load_persisted_settings()
+        assert (after_win.window_w - 1710.0).abs() < 0.001 && (after_win.window_h - 1180.0).abs() < 0.001
+        let widths: Vec<f32> = []
+        widths.push(0.32f32)
+        widths.push(0.10f32)
+        widths.push(0.18f32)
+        widths.push(0.06f32)
+        widths.push(0.12f32)
+        widths.push(0.10f32)
+        widths.push(0.12f32)
+        assert save_col_widths(widths).is_ok()
+        // Saving zoom or cluster settings keeps the remembered geometry and columns.
+        assert save_zoom_milli(1150u64).is_ok()
+        assert save_settings("/tmp/kc", "prod", 1250u64).is_ok()
+        let loaded = load_persisted_settings()
+        assert (loaded.window_w - 1710.0).abs() < 0.001 && (loaded.window_h - 1180.0).abs() < 0.001
+        assert loaded.col_widths.len() == 7u64 && (loaded.col_widths[0u64] - 0.32).abs() < 0.001
+        assert loaded.zoom_milli == 1250u64 && loaded.context == "prod"
+        assert save_window_size(10.0f32, 10.0f32).is_ok()
+        let bounded = load_persisted_settings()
+        assert (bounded.window_w - 900.0).abs() < 0.001 && (bounded.window_h - 600.0).abs() < 0.001
+    }
+}
+
+test "run_kubectl builds the command line, returns stdout, and reports failures" {
+    provide { std.sys.SystemProcess } {
+        let out = run_kubectl("/bin/echo", "/tmp/kc", "kind-dev", ["get", "pods"], 5_000_000_000u64)
+        assert out is .Ok(_)
+        if out is .Ok(text) {
+            assert text.contains("--kubeconfig /tmp/kc")
+            assert text.contains("--context kind-dev")
+            assert text.contains("get pods")
+        }
+        let blank = run_kubectl("/usr/bin/true", "", "", Vec.new(), 5_000_000_000u64)
+        assert blank is .Ok(_)
+        let failed = run_kubectl("/usr/bin/false", "", "", Vec.new(), 5_000_000_000u64)
+        assert failed is .Err(_)
+        if failed is .Err(message) {
+            assert message.contains("kubectl exited with an error")
+        }
+    }
+}
+
+test "live restart and delete target the right kubectl resource commands" {
+    assert can_restart_live("Deployment") && can_restart_live("CronJob") && can_restart_live("Pod")
+    assert !can_restart_live("Job") && !can_restart_live("ConfigMap")
+    assert resource_arg("CronJob") == "cronjob" && resource_arg("ServiceAccount") == "serviceaccount"
+    // Args match exactly what will be spawned as a detached kubectl job.
+    let rc = Resource {
+        name: "nightly"
+        kind: "CronJob"
+        ns: "shop"
+        pods: "0"
+        cpu_text: "0.00m"
+        mem_text: "0.00Mi"
+        cpu_fill: 0.0
+        mem_fill: 0.0
+        status_text: "Scheduled"
+        status: .Healthy
+        is_app: true
+        age: "1d"
+        image: ""
+        restarts: 0u64
+        node: ""
+        cpu_detail: ""
+        mem_detail: ""
+        deleted: false
+    }
+    let rargs = restart_live_args(rc.clone(), 1_700_000_000u64)
+    assert rargs[0u64] == "create" && rargs[1u64] == "job"
+    assert rargs[2u64] == "nightly-manual-1700000000" && rargs[3u64] == "--from=cronjob/nightly"
+    let dargs = delete_live_args(rc.clone())
+    assert dargs[0u64] == "delete" && dargs[1u64] == "cronjob/nightly" && dargs[2u64] == "-n" && dargs[3u64] == "shop"
+    assert dargs[4u64] == "--ignore-not-found"
+    let pod = rc
+    pod.kind = "Pod"
+    pod.name = "web-0"
+    let pargs = restart_live_args(pod, 1u64)
+    assert pargs[0u64] == "delete" && pargs[1u64] == "pod/web-0" && pargs[4u64] == "--wait=false"
+}
+
+test "noisy kubectl connection logs fold into one concise error line" {
+    let noisy = r#"E1230 12:08:56.346549 15148 memcache.go:381] "Couldn't get current server API group list" err="Get \"http://127.0.0.1:18081/api?timeout=32s\": dial tcp 127.0.0.1:18081: connect: connection refused" E1230 12:08:56.346710 15148 memcache.go:381] couldn't get current server API group list"#
+    let clean = clip_error(noisy)
+    assert clean == "Get \"http://127.0.0.1:18081/api?timeout=32s\": dial tcp 127.0.0.1:18081: connect: connection refused"
+    assert clean.len() < 120u64
+    let direct = clip_error("Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout\nsecond line")
+    assert direct == "Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout"
+    let notfound = clip_error("Error from server (NotFound): namespaces \"nope\" not found")
+    assert notfound.starts_with("Error from server (NotFound)")
+}
+
+test "detail parsing extracts labels, annotations, selector, images, and containers" {
+    let dep = r#"{
+      "apiVersion":"apps/v1","kind":"Deployment",
+      "metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z",
+        "labels":{"app":"web","tier":"front"},"annotations":{"deployment.kubernetes.io/revision":"12","meta.helm.sh/release-name":"shop"}},
+      "spec":{"replicas":2,"selector":{"matchLabels":{"app":"web"}},
+        "template":{"spec":{"containers":[{"name":"laravel","image":"shop/web:1.0","resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"500m","memory":"512Mi"}}},{"name":"sidecar","image":"envoy:1.0"}]}}},
+      "status":{}
+    }"#
+    let d = match parse_live_detail("Deployment", "web", "shop", dep, test_now()) {
+        .Ok(x) => x,
+        .Err(e) => { dbg(e); LiveDetail { age: "", images: [], labels: [], annotations: [], selector: [], containers: [], node: "", owner_kind: "", owner_name: "", req_cpu_m: 0.0, req_mem_mi: 0.0, lim_cpu_m: 0.0, lim_mem_mi: 0.0, services: [], ingresses: [], config_maps: [], pvcs: [] } }
+    }
+    dbg(d.labels.len())
+    assert d.age == "10d"
+    assert d.labels.len() == 2u64
+    assert d.annotations.len() == 2u64
+    assert d.selector.len() == 1u64 && d.selector[0u64].0 == "app" && d.selector[0u64].1 == "web"
+    assert d.images.len() == 2u64 && d.images[0u64].container == "laravel" && d.images[0u64].image == "shop/web:1.0"
+    // Requests and limits are summed across the template containers and multiplied by replicas (2).
+    assert (d.req_cpu_m - 200.0).abs() < 0.01
+    assert (d.req_mem_mi - 256.0).abs() < 0.01
+    assert (d.lim_cpu_m - 1_000.0).abs() < 0.01
+    assert (d.lim_mem_mi - 1_024.0).abs() < 0.01
+
+    let pod = r#"{
+      "apiVersion":"v1","kind":"Pod",
+      "metadata":{"name":"web-abc-123","namespace":"shop","creationTimestamp":"2026-12-30T11:30:00Z","labels":{"app":"web"},"annotations":{"cni.projectcalico.org/podIP":"10.42.71.118/32"},
+        "ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"web-7c9987c7f","controller":true}]},
+      "spec":{"nodeName":"node-1","containers":[{"name":"laravel","image":"shop/web:1.0","resources":{"requests":{"cpu":"100m","memory":"128Mi"}}}],"initContainers":[{"name":"wait-for-redis","image":"busybox:1.36"}]},
+      "status":{"phase":"Running","containerStatuses":[{"name":"laravel","ready":true,"restartCount":2,"state":{"running":{}}}],
+        "initContainerStatuses":[{"name":"wait-for-redis","ready":true,"restartCount":0,"state":{"terminated":{"exitCode":0,"reason":"Completed"}}}]}
+    }"#
+    let pd = match parse_live_detail("Pod", "web-abc-123", "shop", pod, test_now()) {
+        .Ok(x) => x,
+        .Err(e) => { dbg(e); LiveDetail { age: "", images: [], labels: [], annotations: [], selector: [], containers: [], node: "", owner_kind: "", owner_name: "", req_cpu_m: 0.0, req_mem_mi: 0.0, lim_cpu_m: 0.0, lim_mem_mi: 0.0, services: [], ingresses: [], config_maps: [], pvcs: [] } }
+    }
+    assert pd.node == "node-1" && pd.owner_kind == "ReplicaSet" && pd.owner_name == "web-7c9987c7f"
+    assert pd.age == "30m"
+    assert pd.images.len() == 1u64 && pd.images[0u64].container == "laravel"
+    assert pd.containers.len() == 2u64
+    assert pd.containers[0u64].name == "wait-for-redis" && pd.containers[0u64].status_text == "Terminated" && pd.containers[0u64].status is .Healthy
+    assert pd.containers[1u64].name == "laravel" && pd.containers[1u64].status_text == "Running" && pd.containers[1u64].restarts == 2u64 && pd.containers[1u64].status is .Healthy
+    assert (pd.req_cpu_m - 100.0).abs() < 0.01 && (pd.req_mem_mi - 128.0).abs() < 0.01
+    // Container metrics attach by container name.
+    let pm = r#"{"kind":"PodMetrics","containers":[{"name":"laravel","usage":{"cpu":"4m","memory":"125Mi"}},{"name":"wait-for-redis","usage":{"cpu":"0","memory":"0"}}]}"#
+    let with_metrics = apply_container_metrics(pd.containers, pm)
+    assert (with_metrics[1u64].cpu_m - 4.0).abs() < 0.01 && (with_metrics[1u64].mem_mi - 125.0).abs() < 0.01
+}
+
+test "terminal commands quote kubeconfig paths, contexts, and resource names safely" {
+    let shell = pod_shell_command("/opt/homebrew/bin/kubectl", "/Users/ada/My Configs/kube.yaml", "kind dev", "web-abc-123", "shop")
+    assert shell == "'/opt/homebrew/bin/kubectl' --kubeconfig '/Users/ada/My Configs/kube.yaml' --context 'kind dev' exec -it 'web-abc-123' -n 'shop' -- sh"
+    let edit = edit_yaml_command("kubectl", "/tmp/ada's kube.yaml", "prod-eu", "Deployment", "web", "shop")
+    assert edit == "'kubectl' --kubeconfig '/tmp/ada'\\''s kube.yaml' --context 'prod-eu' edit 'deployment/web' -n 'shop'"
+}
+
+test "service selector matching and event parsing handle real API shapes" {
+    let services = r#"{
+      "kind":"ServiceList","items":[
+        {"kind":"Service","metadata":{"name":"web","namespace":"shop"},"spec":{"type":"ClusterIP","selector":{"app":"web"},"ports":[{"name":"http","port":80,"targetPort":"http","protocol":"TCP"}]}},
+        {"kind":"Service","metadata":{"name":"other","namespace":"shop"},"spec":{"type":"ClusterIP","selector":{"app":"other"},"ports":[{"port":8080}]}},
+        {"kind":"Service","metadata":{"name":"web-other-ns","namespace":"other"},"spec":{"type":"ClusterIP","selector":{"app":"web"},"ports":[{"port":80}]}}
+      ]
+    }"#
+    let svcs = parse_services_for_selector(services, "shop", [("app", "web")])
+    assert svcs.len() == 1u64
+    assert svcs[0u64].name == "web" && svcs[0u64].kind == "ClusterIP" && svcs[0u64].ports.len() == 1u64
+    assert svcs[0u64].ports[0u64].port == "80" && svcs[0u64].ports[0u64].target == "http"
+
+    let events = r#"{
+      "kind":"EventList","items":[
+        {"metadata":{"name":"e1","creationTimestamp":"2026-12-30T11:30:00Z"},"involvedObject":{"kind":"Deployment","name":"web","namespace":"shop"},
+         "type":"Warning","reason":"ScalingReplicaSet","message":"Scaled up replica set web-abc to 2","count":3,"lastTimestamp":"2026-12-30T11:45:00Z","source":{"component":"deployment-controller","host":"node-1"}},
+        {"metadata":{"name":"e2"},"involvedObject":{"kind":"Pod","name":"web-abc-123","namespace":"shop"},"type":"Normal","reason":"Pulled","message":"Pulled image","count":1,"eventTime":"2026-12-30T11:50:00Z"}
+      ]
+    }"#
+    let evs = parse_events(events, "Deployment", "web", test_now())
+    assert evs.len() == 1u64
+    assert evs[0u64].kind == "Warning" && evs[0u64].reason == "ScalingReplicaSet" && evs[0u64].age == "15m"
+    assert evs[0u64].count == 3u64 && evs[0u64].source == "deployment-controller · node-1"
+    let none = parse_events(events, "Service", "web", test_now())
+    assert none.is_empty()
+}
+
+test "packaged app font path points at Contents/Resources" {
+    assert bundled_openmono_path("/Applications/Plexus.app/Contents/MacOS/plexus") == "/Applications/Plexus.app/Contents/Resources/OpenMono-Regular.ttf"
+    assert bundled_openmono_path("").is_empty()
+}
+
+test "openmono font spec uses the bundled asset, then family name, with env override" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Env.Test.unset("PLEXUS_MONO_FONT")
+        assert openmono_font_spec() == "OpenMono"
+        std.sys.Fs.make_dir_all("assets/fonts")?
+        std.sys.Fs.write("assets/fonts/OpenMono-Regular.ttf", [1u8])?
+        assert openmono_font_spec() == "assets/fonts/OpenMono-Regular.ttf"
+        std.sys.Env.Test.set("PLEXUS_MONO_FONT", "/tmp/CustomMono.ttf")
+        assert openmono_font_spec() == "/tmp/CustomMono.ttf"
+    }
+}
+
+test "zoom persists in settings and is restored with or without a saved cluster" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-zoom-test")
+        assert load_persisted_settings().zoom_milli == 1000u64
+        assert save_zoom_milli(1300u64).is_ok()
+        assert load_persisted_settings().zoom_milli == 1300u64
+        assert load_persisted_settings().kubeconfig.is_empty()
+        assert save_settings("/tmp/kc", "prod", 1200u64).is_ok()
+        let loaded = load_persisted_settings()
+        assert loaded.kubeconfig == "/tmp/kc" && loaded.context == "prod" && loaded.zoom_milli == 1200u64
+        assert save_zoom_milli(900u64).is_ok()
+        let updated = load_persisted_settings()
+        assert updated.kubeconfig == "/tmp/kc" && updated.context == "prod" && updated.zoom_milli == 900u64
+    }
+}
+
+test "log stream args request follow and overlap matching dedupes reconnect tails" {
+    let args = logs_stream_args("Deployment", "web", "shop", [("app", "web")], "", 500u64)
+    assert args.contains("logs")
+    assert args.contains("--follow=true")
+    assert args.contains("--prefix=true")
+    assert args.contains("--tail=500")
+    let (wait0, drop0) = log_stream_overlap(Vec.new(), ["a", "b"].to_vec())
+    assert !wait0 && drop0 == 0u64
+    let existing: Vec<str> = ["a", "b", "c", "d"].to_vec()
+    let (wait1, drop1) = log_stream_overlap(existing, ["c", "d"].to_vec())
+    assert wait1 && drop1 == 0u64
+    let (wait2, drop2) = log_stream_overlap(existing, ["c"].to_vec())
+    assert wait2 && drop2 == 0u64
+    let (wait3, drop3) = log_stream_overlap(existing, ["c", "d", "e", "f"].to_vec())
+    assert !wait3 && drop3 == 2u64
+    let (wait4, drop4) = log_stream_overlap(existing, ["a", "b", "c", "d", "e"].to_vec())
+    assert !wait4 && drop4 == 4u64
+    let (wait5, drop5) = log_stream_overlap(existing, ["x", "y"].to_vec())
+    assert !wait5 && drop5 == 0u64
+}
+
+test "log stream script redirects output and writes its exit status" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-stream-test")
+        let script = log_stream_script("/opt/homebrew/bin/kubectl", "/tmp/my kube.yaml", "kind dev", 7u64, ["logs", "pod/web-0", "-n", "shop"])
+        assert script.contains("'/opt/homebrew/bin/kubectl' --kubeconfig '/tmp/my kube.yaml' --context 'kind dev' 'logs' 'pod/web-0' '-n' 'shop' > '/tmp/plexus-stream-test/jobs/7.stream.out' 2> '/tmp/plexus-stream-test/jobs/7.stream.err'")
+        assert script.contains("code=$?\n")
+        assert script.contains("printf '%s' \"$$code\" > '/tmp/plexus-stream-test/jobs/7.stream.status.tmp' && mv '/tmp/plexus-stream-test/jobs/7.stream.status.tmp' '/tmp/plexus-stream-test/jobs/7.stream.status'")
+    }
+}
+
+test "streaming logs return only new complete lines and keep partial lines buffered" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-stream-read")
+        std.sys.Fs.make_dir_all("/tmp/plexus-stream-read/jobs")?
+        std.sys.Fs.write("/tmp/plexus-stream-read/jobs/9.stream.out", std.bytes.of_str("first\nsecond\npart"))?
+        let (lines1, off1) = read_log_stream_delta(9u64, 0u64)
+        assert lines1.len() == 2u64 && lines1[0u64] == "first" && lines1[1u64] == "second"
+        assert off1 == 13u64
+        let (lines2, off2) = read_log_stream_delta(9u64, off1)
+        assert lines2.is_empty() && off2 == off1
+        let whole = "${std.sys.Fs.read_text("/tmp/plexus-stream-read/jobs/9.stream.out")?}ial\nthird\n"
+        std.sys.Fs.write("/tmp/plexus-stream-read/jobs/9.stream.out", std.bytes.of_str(whole))?
+        let (lines3, off3) = read_log_stream_delta(9u64, off1)
+        assert lines3.len() == 2u64 && lines3[0u64] == "partial" && lines3[1u64] == "third"
+        assert off3 == whole.len()
+    }
+}
+
+test "all-resources parsing includes secret metadata and extra built-in kinds" {
+    let secrets = "shop web-tls kubernetes.io/tls 2026-12-20T12:00:00Z\nshop api opaque 2026-12-30T11:30:00Z\n<censored> bad\n"
+    let rows = parse_secret_rows(secrets, test_now())
+    assert rows.len() == 2u64
+    assert rows[0u64].kind == "Secret" && rows[0u64].ns == "shop" && rows[0u64].name == "web-tls"
+    assert rows[0u64].status_text == "kubernetes.io/tls" && rows[0u64].age == "10d" && rows[0u64].status is .Neutral
+    assert rows[1u64].status_text == "opaque" && rows[1u64].age == "30m"
+    let args = secrets_metadata_args()
+    assert args.contains("secrets") && args.contains("custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type,CREATED:.metadata.creationTimestamp")
+
+    let text = r#"{
+      "kind": "List",
+      "items": [
+        {"kind":"ReplicaSet","metadata":{"name":"web-abc","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{"replicas":2},"status":{"readyReplicas":1}},
+        {"kind":"PersistentVolumeClaim","metadata":{"name":"data","namespace":"db","creationTimestamp":"2026-12-29T12:00:00Z"},
+         "spec":{},"status":{"phase":"Bound"}},
+        {"kind":"PersistentVolumeClaim","metadata":{"name":"wait","namespace":"db","creationTimestamp":"2026-12-30T11:50:00Z"},
+         "spec":{},"status":{"phase":"Pending"}},
+        {"kind":"HorizontalPodAutoscaler","metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{},"status":{"currentReplicas":2,"desiredReplicas":4}},
+        {"kind":"PodDisruptionBudget","metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},
+         "spec":{},"status":{"currentHealthy":1,"desiredHealthy":2}},
+        {"kind":"NetworkPolicy","metadata":{"name":"deny","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"}},
+        {"kind":"Role","metadata":{"name":"reader","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"}}
+      ]
+    }"#
+    let rs = match parse_workloads(text, test_now()) { .Ok(v) => v, .Err(_) => { assert false; Vec.new<Resource>() } }
+    assert rs.len() == 7u64
+    assert rs[0u64].kind == "ReplicaSet" && rs[0u64].pods == "1/2" && rs[0u64].status_text == "Progressing" && !rs[0u64].is_app
+    assert rs[1u64].kind == "PersistentVolumeClaim" && rs[1u64].status_text == "Bound" && rs[1u64].status is .Healthy
+    assert rs[2u64].status_text == "Pending" && rs[2u64].status is .Progressing
+    assert rs[3u64].kind == "HorizontalPodAutoscaler" && rs[3u64].status_text == "Scaling" && rs[3u64].status is .Progressing
+    assert rs[4u64].kind == "PodDisruptionBudget" && rs[4u64].pods == "1/2" && rs[4u64].status_text == "At risk"
+    assert rs[5u64].kind == "NetworkPolicy" && rs[5u64].status_text == "Active" && rs[5u64].status is .Neutral
+    assert rs[6u64].kind == "Role" && rs[6u64].status_text == "Active"
+}
+
+test "snapshot job merges metadata-only secrets and tolerates secret list failure" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-snap-secrets")
+        std.sys.Fs.make_dir_all("/tmp/plexus-snap-secrets/jobs")?
+        let meta = r#"{"kind":"List","items":[{"kind":"Namespace","metadata":{"name":"shop"}}]}"#
+        let work = r#"{"kind":"List","items":[{"kind":"ConfigMap","metadata":{"name":"web-config","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"}}]}"#
+        std.sys.Fs.write("/tmp/plexus-snap-secrets/jobs/5.snap.meta", std.bytes.of_str(meta))?
+        std.sys.Fs.write("/tmp/plexus-snap-secrets/jobs/5.snap.work", std.bytes.of_str(work))?
+        std.sys.Fs.write("/tmp/plexus-snap-secrets/jobs/5.snap.secrets", std.bytes.of_str("shop web-tls kubernetes.io/tls 2026-12-20T12:00:00Z\n"))?
+        std.sys.Fs.write("/tmp/plexus-snap-secrets/jobs/5.snap.status", std.bytes.of_str("0 0 0 0 0 1 1 0"))?
+        let snap = match finish_snapshot_job(5u64, test_now(), "kubectl") { .Ok(x) => x, .Err(_) => { assert false; return } }
+        assert snap.resources.len() == 2u64
+        let saw_secret = false
+        for i in 0..snap.resources.len() {
+            if snap.resources[i].kind == "Secret" && snap.resources[i].name == "web-tls" {
+                saw_secret = true
+                assert snap.resources[i].status_text == "kubernetes.io/tls" && snap.resources[i].ns == "shop"
+            }
+        }
+        assert saw_secret
+
+        let p2 = snapshot_job_paths(6u64)
+        std.sys.Fs.write(p2.meta, std.bytes.of_str(meta))?
+        std.sys.Fs.write(p2.work, std.bytes.of_str(work))?
+        std.sys.Fs.write(p2.status, std.bytes.of_str("0 0 0 0 0 1 1 1"))?
+        let snap2 = match finish_snapshot_job(6u64, test_now(), "kubectl") { .Ok(x) => x, .Err(_) => { assert false; return } }
+        assert snap2.resources.len() == 1u64 && snap2.resources[0u64].kind == "ConfigMap"
+    }
+}
+
+test "related detail resources parse services, ingresses, config maps, and PVCs" {
+    let workload = r#"{
+      "kind":"Deployment","metadata":{"name":"one-shop-transip-laravel-web","namespace":"shop"},
+      "spec":{"selector":{"matchLabels":{"app":"web"}},"template":{"spec":{
+        "containers":[{"name":"web","image":"shop/web:1","envFrom":[{"configMapRef":{"name":"one-shop-transip-laravel-environment-variables"}}]}],
+        "volumes":[{"name":"uploads","persistentVolumeClaim":{"claimName":"upload-pv"}}]
+      }}}
+    }"#
+    let related = r#"{"kind":"List","items":[
+      {"kind":"Service","metadata":{"name":"web","namespace":"shop"},"spec":{"type":"ClusterIP","selector":{"app":"web"},"ports":[{"port":80,"targetPort":"http","name":"http"}]}},
+      {"kind":"Ingress","metadata":{"name":"web-ing","namespace":"shop"},"spec":{"rules":[{"host":"shop.transip.nl","http":{"paths":[{"path":"/","backend":{"service":{"name":"web"}}}]}}]}},
+      {"kind":"Ingress","metadata":{"name":"other-ing","namespace":"shop"},"spec":{"rules":[{"host":"other.example","http":{"paths":[{"path":"/","backend":{"service":{"name":"other"}}}]}}]}},
+      {"kind":"ConfigMap","metadata":{"name":"one-shop-transip-laravel-environment-variables","namespace":"shop"},"data":{"APP_ENV":"production","APP_BRAND":"transip"}},
+      {"kind":"ConfigMap","metadata":{"name":"other-config","namespace":"shop"},"data":{"X":"1"}},
+      {"kind":"PersistentVolumeClaim","metadata":{"name":"upload-pv","namespace":"shop"},"spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"fast","resources":{"requests":{"storage":"10Gi"}}},"status":{"phase":"Bound"}},
+      {"kind":"PersistentVolumeClaim","metadata":{"name":"other-pvc","namespace":"shop"},"spec":{},"status":{"phase":"Pending"}}
+    ]}"#
+    let (svcs, ings, cms, pvcs) = parse_related_resources(related, workload, "shop", [("app", "web")])
+    assert svcs.len() == 1u64 && svcs[0u64].name == "web" && svcs[0u64].ports.len() == 1u64
+    assert ings.len() == 1u64 && ings[0u64].name == "web-ing" && ings[0u64].hosts == "shop.transip.nl"
+    assert ings[0u64].paths == "/" && ings[0u64].services == "web"
+    assert cms.len() == 1u64 && cms[0u64].name == "one-shop-transip-laravel-environment-variables"
+    assert cms[0u64].data.len() == 2u64 && cms[0u64].data[0u64].0 == "APP_BRAND" && cms[0u64].data[1u64].1 == "production"
+    assert pvcs.len() == 1u64 && pvcs[0u64].name == "upload-pv" && pvcs[0u64].status == "Bound"
+    assert pvcs[0u64].capacity == "10Gi" && pvcs[0u64].access == "ReadWriteOnce" && pvcs[0u64].storage_class == "fast"
+    assert workload_prefix_for("one-shop-transip-laravel-web") == "one-shop-transip-laravel"
+    assert workload_prefix_for("redis-master") == "redis-master"
+}

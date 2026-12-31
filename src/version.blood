@@ -1,0 +1,5 @@
+/// Current Plexus release version. The release workflow overwrites this file from the git tag
+/// before building the shipped app, so an installed copy knows exactly what it is running.
+namespace plexus
+
+pub const APP_VERSION: str = "0.2.0"
