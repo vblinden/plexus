@@ -24,8 +24,23 @@ Plexus is a Kubernetes workspace inspired by [Infra](https://infra.app/), design
 
 ## Screenshots
 
-| Browse | Resource detail | Logs | Utilization |
-| :---: | :---: | :---: | :---: |
-| <img src="docs/browse.png" alt="Browse resources" width="100%" /> | <img src="docs/detail.png" alt="Resource detail" width="100%" /> | <img src="docs/logs.png" alt="Live logs" width="100%" /> | <img src="docs/utilization.png" alt="Cluster utilization" width="100%" /> |
+<p align="center">
+  <img src="docs/browse.png" alt="Browse resources with sortable columns and resizable sidebar" width="100%" />
+</p>
 
-*Previews rendered headlessly against a local sample cluster; native traffic lights sit in the empty top-left strip at runtime.*
+<p align="center">
+  <img src="docs/palette.png" alt="Command palette searching namespaces, resources, and screens" width="49%" />
+  <img src="docs/terminal.png" alt="Embedded terminal drawer" width="49%" />
+</p>
+
+<p align="center">
+  <img src="docs/detail.png" alt="Resource detail overview with utilization and related resources" width="49%" />
+  <img src="docs/logs.png" alt="Streaming resource logs" width="49%" />
+</p>
+
+<p align="center">
+  <img src="docs/utilization.png" alt="Cluster utilization dashboard" width="49%" />
+  <img src="docs/settings.png" alt="Merged kubeconfig settings" width="49%" />
+</p>
+
+*Previews rendered headlessly against the built-in demo cluster.*

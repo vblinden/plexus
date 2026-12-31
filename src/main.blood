@@ -460,6 +460,7 @@ pub enum Msg {
     RetryLivePoll
     UpdatePoll
     InstallUpdate
+    CheckForUpdates
     BootUpdateCheck
     AutoUpdateCheck { gen: u64 }
     TextEditIgnored
@@ -1819,8 +1820,8 @@ fn version_tag(version: str) -> str {
     if norm.is_empty() { "" } else { "v${norm}" }
 }
 
-fn update_button_width(compact: bool) -> f32 {
-    if compact { 92.0f32 } else { 166.0f32 }
+fn update_button_width(compact: bool, installing: bool) -> f32 {
+    if installing { 132.0f32 } else if compact { 92.0f32 } else { 166.0f32 }
 }
 
 fn update_button(mut v: ui.View<Msg>, s: AppState, compact: bool) {
@@ -1841,7 +1842,7 @@ fn update_button(mut v: ui.View<Msg>, s: AppState, compact: bool) {
     })
     let tag = version_tag(s.update_version)
     let label = if s.update_installing { "Installing…" } else if compact { "Update" } else { "Update to ${tag}" }
-    v.row("update_button", ui.Box { w: .Fixed { pt: update_button_width(compact) }, h: .Fixed { pt: 34.0 }, style: st, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+    v.row("update_button", ui.Box { w: .Fixed { pt: update_button_width(compact, s.update_installing) }, h: .Fixed { pt: 34.0 }, style: st, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
         if s.update_installing {
             v.describe(ui.DISABLED, "Installing update ${tag}")
         } else {
@@ -1862,7 +1863,7 @@ fn topbar(mut v: ui.View<Msg>, s: AppState, cw: f32) {
     let side_w = if wide { (inner - 336.0f32) * 0.5f32 } else { 60.0f32 }
     let compact_update = cw < 1500.0f32
     let update_shown = !s.update_version.is_empty()
-    let update_reserve = if update_shown { update_button_width(compact_update) + 8.0 } else { 0.0f32 }
+    let update_reserve = if update_shown { update_button_width(compact_update, s.update_installing) + 8.0 } else { 0.0f32 }
     // Keep the centered tabs in place when the update pill appears: borrow space from
     // the history side rather than shrinking the tab rail or overflowing detail controls.
     let hist_w: ui.Sizing = if wide { .Fixed { pt: side_w - update_reserve } } else { .Hug }
@@ -5587,7 +5588,7 @@ fn settings_shortcuts_body(mut v: ui.View<Msg>, inner_w: f32) {
 fn settings_about_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
     let _ = inner_w
     let paths = active_kubeconfig_paths(s)
-    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
     v.scroll("settings_about_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         v.col("about_content", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }, |mut v| {
             section_label(mut v, "APPLICATION")
@@ -5613,12 +5614,14 @@ fn settings_about_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
             v.col("about_info", ui.Box { w: .Fill, h: .Hug, style: info_st }, |mut v| {
                 let update_text = if s.update_installing {
                     "Installing v${s.update_version}…"
+                } else if s.update_checking {
+                    "Checking for updates…"
                 } else if !s.update_version.is_empty() {
                     "v${s.update_version} available"
                 } else if s.update_error.is_empty() {
-                    "Up to date · checked automatically"
+                    "Up to date"
                 } else {
-                    "Automatic check unavailable"
+                    "Could not check for updates"
                 }
                 settings_info_row(mut v, "about_app", "Version", "v${APP_VERSION}", true)
                 settings_info_row(mut v, "about_updates", "Updates", update_text, false)
@@ -5626,7 +5629,40 @@ fn settings_about_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
             })
         })
     })
+    v.row("settings_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }, |mut v| {
+        v.row("settings_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+            settings_check_updates_button(mut v, s)
+        })
     })
+    })
+}
+
+fn settings_check_updates_button(mut v: ui.View<Msg>, s: AppState) {
+    let busy = s.update_checking || s.update_installing
+    let id = v.scope_id().child("check_updates")
+    let st = v.style(ui.Style {
+        bg: .Some(c(0x2a2a2d))
+        hover_bg: .Some(c(0x343438))
+        pressed_bg: .Some(c(0x2e2e32))
+        border_w: 1.0
+        border: .Some(c(0x3d3d41))
+        radius: 7.0
+        pad: ui.Insets.xy(11.0, 0.0)
+        focus_for: id
+        opacity: if busy { 0.62 } else { 1.0 }
+    })
+    let label = if s.update_installing { "Installing…" } else if s.update_checking { "Checking…" } else { "Check for updates" }
+    v.row("check_updates", ui.Box { w: .Fixed { pt: 166.0 }, h: .Fixed { pt: 34.0 }, style: st, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        if busy {
+            v.describe(ui.DISABLED, label)
+        } else {
+            v.on_click(.CheckForUpdates)
+            v.describe_click_label("Check for updates")
+        }
+        lucide_icon(mut v, "icon", "arrow.clockwise", 16.0, 12.0, 1u8, ui.IconTint.Color { color: if busy { text_dim() } else { text_secondary() } })
+        let ts = txt(mut v, 12.8, ui.FACE_MEDIUM, if busy { text_muted() } else { text_secondary() })
+        v.text("label", label, ts)
+    }
 }
 
 fn settings_content(mut v: ui.View<Msg>, s: AppState, panel_w: f32, panel_h: f32) {
@@ -6497,6 +6533,12 @@ fn schedule_update_recheck(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
     s.update_timer_gen += 1u64
     let gen = s.update_timer_gen
     cmds.after(std.time.millis(UPDATE_RECHECK_MS), .AutoUpdateCheck { gen })
+}
+
+fn manual_update_check(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { UpdateWorker, std.sys.Clock } {
+    if s.update_checking || s.update_installing { return }
+    s.update_error = ""
+    check_for_updates(mut s, mut cmds)
 }
 
 /// Starts a background check against GitHub Releases. Automatic checks stay quiet on failure;
@@ -9562,6 +9604,9 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
         .InstallUpdate => {
             install_update(mut s, mut cmds)
         }
+        .CheckForUpdates => {
+            manual_update_check(mut s, mut cmds)
+        }
         .UpdatePoll => {
             poll_update_worker(mut s, mut cmds)
         }
@@ -10694,6 +10739,7 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .RetryLivePoll => {}
         .UpdatePoll => {}
         .InstallUpdate => {}
+        .CheckForUpdates => {}
         .BootUpdateCheck => {}
         .AutoUpdateCheck { gen } => {
             let _ = gen

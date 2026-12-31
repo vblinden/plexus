@@ -1594,7 +1594,10 @@ test "top-right update install reports progress and result" {
         w.prefer(.Instant)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         let btn = ui.key("root").child("shell").child("main").child("topbar").child("right").child("update_button")
-        assert w.rect_of(btn) is .Some(_)
+        match w.rect_of(btn) {
+            .Some(r) => assert r.w >= 130.0f32
+            .None => assert false
+        }
 
         // Failure clears the installing state and surfaces the error.
         set_update_outcome(rec, UpdateOutcome { kind: 1u64, error: "Update download failed. Check your connection and try again." })
@@ -1949,6 +1952,7 @@ test "ui: Cmd+, opens settings with kubeconfig list and remove controls, Escape 
     assert s.settings_section == 4u64
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w.rect_of(content.child("settings_body").child("settings_about_scroll").child("about_content").child("about_card")) is .Some(_)
+    assert w.rect_of(content.child("settings_body").child("settings_foot").child("settings_actions").child("check_updates")) is .Some(_)
     w.input_with(mut s, .Activate { id: tabs.index(0u64) }, draw, test_on)
     assert s.settings_section == 0u64
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
@@ -2505,4 +2509,27 @@ test "ui: dragging the sidebar divider resizes the sidebar and shows resize curs
         .Some(rect) => assert (rect.w - s.sidebar_w).abs() < 1.0
         .None => assert false
     }
+}
+
+
+test "manual update check starts a fresh check after boot" {
+    let rec = new_update_rec()
+    provide { RecordingUpdateWorker(rec), std.sys.Clock.Fixed } {
+        let s = initial_state()
+        let boot_cmds = ui.Cmds.new<Msg>()
+        run_boot_update_check(mut s, mut boot_cmds)
+        assert s.update_checking && recorded_updates(rec).checks == 1u64
+        set_update_outcome(rec, UpdateOutcome { kind: 0u64, version: "${APP_VERSION}", url: "" })
+        let poll_cmds = ui.Cmds.new<Msg>()
+        poll_update_worker(mut s, mut poll_cmds)
+        assert !s.update_checking
+        let manual_cmds = ui.Cmds.new<Msg>()
+        manual_update_check(mut s, mut manual_cmds)
+        assert s.update_checking && recorded_updates(rec).checks == 2u64
+        // A second click while checking does not queue another request.
+        let again_cmds = ui.Cmds.new<Msg>()
+        manual_update_check(mut s, mut again_cmds)
+        assert recorded_updates(rec).checks == 2u64
+    }
+    std.sync.Shared.release_mutex<UpdateRec>(move rec)
 }
