@@ -1,15 +1,9 @@
-<table>
-  <tr>
-    <td width="144" valign="middle">
-      <img src="assets/AppIcon.png" width="128" height="128" alt="Plexus app icon" />
-    </td>
-    <td valign="middle">
-      <h1>Plexus</h1>
-      <p><strong>A native macOS Kubernetes workspace inspired by <a href="https://infra.app/">Infra</a>.</strong></p>
-      <p>Plexus connects to real clusters through your kubeconfig and <code>kubectl</code>. Browse workloads across all namespaces, inspect resources with live metrics, logs, events, and YAML, open a shell or edit YAML in an embedded terminal, scale workloads, forward ports, and manage merged kubeconfig files from Settings. A fully offline demo cluster is included for exploring without a cluster.</p>
-    </td>
-  </tr>
-</table>
+<h1 align="center">
+  <img src="assets/AppIcon.png" width="96" alt="Plexus" align="absmiddle">
+  Plexus
+</h1>
+
+Plexus is a native macOS Kubernetes workspace inspired by [Infra](https://infra.app/). It connects to real clusters through your kubeconfig and `kubectl`: browse workloads across all namespaces, inspect resources with live metrics, logs, events, and YAML, open a shell or edit YAML in an embedded terminal, scale workloads, forward ports, and manage merged kubeconfig files from Settings. A fully offline demo cluster is included for exploring without a cluster.
 
 ## Features
 
