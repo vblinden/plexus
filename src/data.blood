@@ -36,6 +36,7 @@ pub struct Resource {
     pub annotations: Vec<(str, str)> = []
     pub owner_kind: str = ""
     pub owner_name: str = ""
+    pub api_resource: str = ""
 }
 
 pub struct Cluster {

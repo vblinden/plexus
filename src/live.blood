@@ -198,6 +198,36 @@ pub fn remove_kubeconfig_path(paths: Vec<str>, ix: u64) -> Vec<str> {
     out
 }
 
+/// Moves the kubeconfig path at `from` to position `to`, preserving the order of the rest.
+pub fn move_kubeconfig_path(paths: Vec<str>, from: u64, to: u64) -> Vec<str> {
+    let n = paths.len()
+    if from >= n || to >= n || from == to {
+        return normalize_kubeconfig_paths(paths)
+    }
+    let moved = paths[from].clone()
+    let remaining: Vec<str> = []
+    let i = 0u64
+    while i < n {
+        if i != from {
+            remaining.push(paths[i].clone())
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    let j = 0u64
+    while j < remaining.len() {
+        if j == to {
+            out.push(moved.clone())
+        }
+        out.push(remaining[j].clone())
+        j += 1u64
+    }
+    if to >= remaining.len() {
+        out.push(moved.clone())
+    }
+    normalize_kubeconfig_paths(out)
+}
+
 /// Builds the full child environment with `KUBECONFIG` overridden, preserving the rest.
 /// Returns `.None` when there is no kubeconfig list to export.
 fn kubeconfig_child_env(kubeconfig: str) -> Option<Vec<str>> needs { std.sys.Env } {
@@ -834,7 +864,117 @@ pub struct SnapshotJobPaths {
     pub version_err: str
     pub secrets: str
     pub secrets_err: str
+    pub custom: str
+    pub custom_err: str
+    pub api: str
+    pub api_err: str
     pub status: str
+}
+
+pub struct PortForwardPaths {
+    pub out: str
+    pub err: str
+    pub status: str
+}
+
+pub fn port_forward_paths(id: u64) -> PortForwardPaths needs { std.sys.Env } {
+    let base = "${live_jobs_dir()}/${id}.fwd"
+    PortForwardPaths {
+        out: "${base}.out"
+        err: "${base}.err"
+        status: "${base}.status"
+    }
+}
+
+pub fn remove_port_forward_files(id: u64) needs { std.sys.Fs, std.sys.Env } {
+    let p = port_forward_paths(id)
+    let tmp = "${p.status}.tmp"
+    let files: [str; 4] = [p.out, p.err, p.status, tmp]
+    let i = 0u64
+    while i < files.len() {
+        let _ = try { std.sys.Fs.remove(files[i])?; true } catch { std.sys.IoError { .. } => false }
+        i += 1u64
+    }
+}
+
+pub fn can_port_forward_live(kind: str) -> bool {
+    kind == "Pod" || kind == "Service" || kind == "Deployment" || kind == "StatefulSet" || kind == "ReplicaSet"
+}
+
+pub fn port_forward_args(kind: str, name: str, ns: str, local_port: u64, remote_port: u64) -> Vec<str> {
+    [
+        "port-forward"
+        "${resource_arg(kind)}/${name}"
+        "-n"
+        ns.clone()
+        "${local_port}:${remote_port}"
+        "--address=127.0.0.1"
+    ]
+}
+
+pub fn port_forward_script(program: str, kubeconfig: str, ctx: str, id: u64, args: Vec<str>) -> str needs { std.sys.Env } {
+    let p = port_forward_paths(id)
+    let cmd = shell_kubectl_command_stream(program, kubeconfig, ctx, args)
+    let script = "${cmd} > ${shell_quote(p.out)} 2> ${shell_quote(p.err)}\n"
+    script.push("code=$$?\n")
+    let tmp = "${p.status}.tmp"
+    script.push("printf '%s' \"$$code\" > ${shell_quote(tmp)} && mv ${shell_quote(tmp)} ${shell_quote(p.status)}\n")
+    script
+}
+
+pub fn spawn_port_forward(program: str, kubeconfig: str, ctx: str, id: u64, args: Vec<str>) -> Result<u32, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.make_dir_all(live_jobs_dir()) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't create the kubectl jobs folder.")
+    }
+    remove_port_forward_files(id)
+    spawn_detached_group_shell(port_forward_script(program, kubeconfig, ctx, id, args))
+}
+
+pub struct PortForwardExit {
+    pub code: u64,
+    pub err: str,
+    pub out: str,
+}
+
+pub fn port_forward_done(id: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = port_forward_paths(id)
+    std.sys.Fs.exists(p.status) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn read_port_forward_output(id: u64) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    let p = port_forward_paths(id)
+    (read_text_or_empty(p.out).trim().clone(), read_text_or_empty(p.err).trim().clone())
+}
+
+pub fn read_port_forward_exit(id: u64) -> Option<PortForwardExit> needs { std.sys.Fs, std.sys.Env } {
+    if !port_forward_done(id) {
+        return .None
+    }
+    let p = port_forward_paths(id)
+    let text = read_text_or_empty(p.status).trim().clone()
+    let code = std.text.parse_u64(text) catch {
+        std.Malformed { .. } => 1u64,
+        std.Overflow { .. } => 1u64,
+    }
+    .Some(PortForwardExit {
+        code
+        err: read_text_or_empty(p.err).trim().clone()
+        out: read_text_or_empty(p.out).trim().clone()
+    })
+}
+
+pub fn stop_port_forward(id: u64, pid: u32) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let finished = port_forward_done(id)
+    if !finished && pid > 0u32 {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "kill -TERM -${pid} 2>/dev/null || true; /usr/bin/pkill -TERM -P ${pid} 2>/dev/null || true; kill -TERM ${pid} 2>/dev/null || true")
+        std.sys.timeout(mut cmd, 1_000_000_000u64)
+        let _ = try { std.sys.Process.run_status(cmd)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    remove_port_forward_files(id)
 }
 
 pub struct MetricsJobPaths {
@@ -871,6 +1011,10 @@ pub fn snapshot_job_paths(id: u64) -> SnapshotJobPaths needs { std.sys.Env } {
         version_err: "${base}.version.err"
         secrets: "${base}.secrets"
         secrets_err: "${base}.secrets.err"
+        custom: "${base}.custom"
+        custom_err: "${base}.custom.err"
+        api: "${base}.api"
+        api_err: "${base}.api.err"
         status: "${base}.status"
     }
 }
@@ -883,11 +1027,12 @@ pub fn snapshot_job_ready(id: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
 pub fn remove_snapshot_job(id: u64) needs { std.sys.Fs, std.sys.Env } {
     let p = snapshot_job_paths(id)
     let tmp = "${p.status}.tmp"
-    let files: [str; 18] = [
+    let files: [str; 22] = [
         p.work, p.work_err, p.work2, p.work2_err,
         p.meta, p.meta_err, p.ns, p.ns_err, p.nodes, p.nodes_err,
         p.metrics, p.metrics_err, p.version, p.version_err,
-        p.secrets, p.secrets_err, p.status, tmp
+        p.secrets, p.secrets_err, p.custom, p.custom_err, p.api, p.api_err,
+        p.status, tmp
     ]
     let i = 0u64
     while i < files.len() {
@@ -940,7 +1085,33 @@ pub fn spawn_snapshot_job_timeout(program: str, kubeconfig: str, ctx: str, id: u
     let metrics_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, ["get", "--raw", "/apis/metrics.k8s.io/v1beta1/pods"], timeout)
     let version_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, ["get", "--raw", "/version"], timeout)
     let secrets_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, secrets_metadata_args(), timeout)
+    let api_cmd = shell_kubectl_command_timeout(program, kubeconfig, ctx, ["api-resources", "--verbs=list", "--namespaced", "-o", "name"], "3s")
+    let base_cmd = shell_kubectl_command_stream(program, kubeconfig, ctx, [])
+    let cu = shell_quote(p.custom)
+    let au = shell_quote(p.api)
+    let ae = shell_quote(p.api_err)
+    let pb = shell_quote("${p.custom}.part")
     let script = ""
+    script.push("(\n")
+    script.push("  : > ${cu}\n")
+    script.push("  if ${api_cmd} > ${au} 2> ${ae}; then\n")
+    script.push("    i=0\n")
+    script.push("    while IFS= read -r res; do\n")
+    script.push("      case \"$$res\" in ''|pods|services|configmaps|serviceaccounts|persistentvolumeclaims|limitranges|resourcequotas|deployments.apps|statefulsets.apps|daemonsets.apps|replicasets.apps|cronjobs.batch|jobs.batch|ingresses.networking.k8s.io|networkpolicies.networking.k8s.io|horizontalpodautoscalers.autoscaling|poddisruptionbudgets.policy|roles.rbac.authorization.k8s.io|rolebindings.rbac.authorization.k8s.io|secrets|events|events.events.k8s.io|endpoints|endpointslices.discovery.k8s.io|leases.coordination.k8s.io|podtemplates|replicationcontrollers|controllerrevisions.apps|pods.metrics.k8s.io|csistoragecapacities.storage.k8s.io|resourceclaims.resource.k8s.io|resourceclaimtemplates.resource.k8s.io|podcertificaterequests.certificates.k8s.io) continue ;; esac\n")
+    script.push("      i=$$((i + 1))\n")
+    script.push("      part=${pb}$$i\n")
+    script.push("      ( if ${base_cmd} get \"$$res\" --all-namespaces -o json --request-timeout=3s 2>/dev/null | /usr/bin/tr -d '\\n' > \"$$part.json\"; then printf '%s\\t' \"$$res\" > \"$$part\"; /bin/cat \"$$part.json\" >> \"$$part\"; fi; rm -f \"$$part.json\" ) &\n")
+    script.push("    done < ${au}\n")
+    script.push("    wait\n")
+    script.push("    for f in ${pb}*; do\n")
+    script.push("      [ -f \"$$f\" ] || continue\n")
+    script.push("      /bin/cat \"$$f\" >> ${cu}\n")
+    script.push("      printf '\\n' >> ${cu}\n")
+    script.push("      rm -f \"$$f\"\n")
+    script.push("    done\n")
+    script.push("  fi\n")
+    script.push(") &\n")
+    script.push("custompid=$$!\n")
     script.push("${secrets_cmd} > ${shell_quote(p.secrets)} 2> ${shell_quote(p.secrets_err)} &\n")
     script.push("secpid=$$!\n")
     script.push("if ${meta_cmd} > ${shell_quote(p.meta)} 2> ${shell_quote(p.meta_err)}\nthen\n  sm=0\nelse\n  sm=$$?\nfi\n")
@@ -957,6 +1128,7 @@ pub fn spawn_snapshot_job_timeout(program: str, kubeconfig: str, ctx: str, id: u
     script.push("  if ${version_cmd} > ${shell_quote(p.version)} 2> ${shell_quote(p.version_err)}\n  then\n    sv=0\n  fi\n")
     script.push("fi\n")
     script.push("wait $$secpid\nssec=$$?\n")
+    script.push("wait $$custompid\n")
     let tmp = "${p.status}.tmp"
     script.push("printf '%s %s %s %s %s %s %s %s' \"$$sm\" \"$$sn\" \"$$snd\" \"$$sw\" \"$$sw2\" \"$$smx\" \"$$sv\" \"$$ssec\" > ${shell_quote(tmp)} && mv ${shell_quote(tmp)} ${shell_quote(p.status)}\n")
     spawn_detached_shell(script)
@@ -993,6 +1165,7 @@ pub fn finish_snapshot_job(id: u64, now_ns: i64, program: str) -> Result<LiveSna
     if ssec == 0u64 {
         append_secret_rows(mut resources, read_text_or_empty(p.secrets), now_ns)
     }
+    append_custom_rows(mut resources, read_text_or_empty(p.custom), now_ns)
     let namespaces: Vec<str> = []
     let empty_nodes = NodeSummary { total: 0u64, ready: 0u64, alloc_cpu_m: 0.0, alloc_mem_mi: 0.0, alloc_pods: 0u64 }
     let nodes = empty_nodes
@@ -1997,6 +2170,129 @@ fn append_secret_rows(mut resources: Vec<Resource>, text: str, now_ns: i64) {
     }
 }
 
+fn custom_status_for(item: view std.json.Value) -> (str, StatusKind) {
+    if item.get_view("status") is .Some(status) {
+        if status.get_view("conditions") is .Some(conds) {
+            let ready_true = false
+            let ready_reason = ""
+            let progressing = false
+            let i = 0u64
+            while i < conds.len() {
+                if conds.at_view(i) is .Some(c) {
+                    let ctype = j_str(c, "type")
+                    let cstatus = j_str(c, "status")
+                    let reason = j_str(c, "reason")
+                    if ctype == "Degraded" && cstatus == "True" {
+                        return (if reason.is_empty() { "Degraded" } else { reason }, .Failed)
+                    }
+                    let key_cond = ctype == "Ready" || ctype == "Available" || ctype == "Synced" || ctype == "Reconciled" || ctype == "Healthy" || ctype == "Established"
+                    if key_cond && cstatus == "False" {
+                        return (if reason.is_empty() { "Not ${ctype}" } else { reason }, .Failed)
+                    }
+                    if cstatus == "True" {
+                        if ctype == "Ready" || ctype == "Healthy" || ctype == "Synced" || ctype == "Reconciled" {
+                            ready_true = true
+                            ready_reason = reason
+                        } else if ctype == "Available" {
+                            ready_true = true
+                            if ready_reason.is_empty() { ready_reason = "Available" }
+                        } else if ctype == "Progressing" {
+                            progressing = true
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            if ready_true {
+                return (if ready_reason.is_empty() { "Ready" } else { ready_reason }, .Healthy)
+            }
+            if progressing {
+                return ("Progressing", .Progressing)
+            }
+        }
+        let phase = j_str(status, "phase")
+        if !phase.is_empty() {
+            if phase == "Running" || phase == "Active" || phase == "Ready" || phase == "Succeeded" || phase == "Bound" || phase == "Available" {
+                return (phase, .Healthy)
+            }
+            if phase == "Failed" || phase == "Error" {
+                return (phase, .Failed)
+            }
+            if phase == "Pending" || phase == "Progressing" || phase == "Terminating" {
+                return (phase, .Progressing)
+            }
+            return (phase, .Neutral)
+        }
+    }
+    ("Present", .Neutral)
+}
+
+fn parse_custom_item(item: view std.json.Value, resource_name: str, now_ns: i64) -> Option<Resource> {
+    let kind = j_str(item, "kind")
+    if kind.is_empty() {
+        return .None
+    }
+    let metadata = item.get_view("metadata") ?? return .None
+    let name = j_str(metadata, "name")
+    let ns = j_str(metadata, "namespace")
+    if name.is_empty() || ns.is_empty() {
+        return .None
+    }
+    let age = human_age(j_str(metadata, "creationTimestamp"), now_ns)
+    let r = base_resource(name, kind, ns, age, "", false)
+    r.api_resource = resource_name.clone()
+    r.pods = "—"
+    let (status_text, status) = custom_status_for(item)
+    r.status_text = status_text
+    r.status = status
+    r.cpu_detail = "Not applicable"
+    r.mem_detail = "Not applicable"
+    .Some(r)
+}
+
+/// Parses newline-delimited `<api-resource>\t<list-json>` rows produced by the snapshot job.
+pub fn parse_custom_resources(text: str, now_ns: i64) -> Vec<Resource> {
+    let out: Vec<Resource> = []
+    let lines = text.lines()
+    let li = 0u64
+    while li < lines.len() {
+        let line = lines[li].trim()
+        if !line.is_empty() {
+            let tab = line.find("\t") catch { NotFound {} => std.u64.MAX }
+            if tab != std.u64.MAX && tab + 1u64 < line.len() {
+                let resource_name = "${line[0..tab]}".trim().clone()
+                let json = "${line[tab + 1u64..]}".trim().clone()
+                if !resource_name.is_empty() && !json.is_empty() {
+                    let root = std.json.Value.parse(json) catch { std.json.Bad { .. } => { li += 1u64; continue } }
+                    if root.get_view("items") is .Some(items) {
+                        let i = 0u64
+                        while i < items.len() {
+                            if items.at_view(i) is .Some(item) {
+                                if parse_custom_item(item, resource_name, now_ns) is .Some(r) {
+                                    out.push(move r)
+                                }
+                            }
+                            i += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        li += 1u64
+    }
+    out
+}
+
+fn append_custom_rows(mut resources: Vec<Resource>, text: str, now_ns: i64) {
+    if text.trim().is_empty() {
+        return
+    }
+    let rows = parse_custom_resources(text, now_ns)
+    for i in 0..rows.len() {
+        resources.push(rows[i].clone())
+    }
+}
+
 pub fn parse_namespaces(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return out }
@@ -2399,6 +2695,14 @@ pub fn can_restart_live(kind: str) -> bool {
     kind == "Deployment" || kind == "StatefulSet" || kind == "DaemonSet" || kind == "Pod" || kind == "CronJob"
 }
 
+pub fn can_scale_live(kind: str) -> bool {
+    kind == "Deployment" || kind == "StatefulSet" || kind == "ReplicaSet"
+}
+
+pub fn scale_live_args(r: Resource, replicas: u64) -> Vec<str> {
+    ["scale", "${resource_arg(r.kind)}/${r.name}", "--replicas=${replicas}", "-n", r.ns.clone()]
+}
+
 pub fn resource_arg(kind: str) -> str {
     if kind == "CronJob" {
         "cronjob"
@@ -2474,10 +2778,18 @@ pub fn restart_live_args(r: Resource, suffix: u64) -> Vec<str> {
     }
 }
 
+fn resource_target(kind: str, name: str, api_resource: str) -> str {
+    if api_resource.is_empty() {
+        "${resource_arg(kind)}/${name}"
+    } else {
+        "${api_resource}/${name}"
+    }
+}
+
 pub fn delete_live_args(r: Resource) -> Vec<str> {
     [
         "delete"
-        "${resource_arg(r.kind)}/${r.name}"
+        "${resource_target(r.kind, r.name, r.api_resource)}"
         "-n"
         r.ns.clone()
         "--ignore-not-found"
@@ -3470,8 +3782,8 @@ pub fn pod_shell_spawn_args(ctx: str, pod: str, ns: str) -> Vec<str> {
 
 /// Raw argv for spawning `kubectl edit` inside an embedded terminal PTY.
 /// The kubeconfig list is passed through the child `KUBECONFIG` environment variable.
-pub fn edit_yaml_spawn_args(ctx: str, kind: str, name: str, ns: str) -> Vec<str> {
-    ["--context", ctx.clone(), "edit", "${resource_arg(kind)}/${name}", "-n", ns.clone()]
+pub fn edit_yaml_spawn_args(ctx: str, kind: str, name: str, ns: str, api_resource: str) -> Vec<str> {
+    ["--context", ctx.clone(), "edit", "${resource_target(kind, name, api_resource)}", "-n", ns.clone()]
 }
 
 fn run_plain(program: str, args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {

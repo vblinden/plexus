@@ -320,6 +320,55 @@ test "metrics job script runs a lightweight metrics query with timeout" {
     }
 }
 
+test "custom resources parse into generic inventory with condition and phase status" {
+    let payload = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"argoproj.io/v1alpha1","kind":"Application","metadata":{"name":"shop-web","namespace":"shop","creationTimestamp":"2026-12-30T11:30:00Z"},"status":{"conditions":[{"type":"Ready","status":"True","reason":"Synced"}]}},{"apiVersion":"argoproj.io/v1alpha1","kind":"Application","metadata":{"name":"broken-app","namespace":"shop","creationTimestamp":"2026-12-30T11:30:00Z"},"status":{"conditions":[{"type":"Ready","status":"False","reason":"Degraded"}]}},{"apiVersion":"argoproj.io/v1alpha1","kind":"Application","metadata":{"name":"pending-app","namespace":"shop","creationTimestamp":"2026-12-30T11:30:00Z"}},{"apiVersion":"cert-manager.io/v1alpha1","kind":"Certificate","metadata":{"name":"web-tls","namespace":"shop","creationTimestamp":"2026-12-30T11:30:00Z"},"status":{"phase":"Running"}}]}"#
+    let line = "applications.argoproj.io\t${payload}\n"
+    let rows = parse_custom_resources(line, test_now())
+    assert rows.len() == 4u64
+    assert rows[0u64].kind == "Application" && rows[0u64].name == "shop-web" && rows[0u64].ns == "shop"
+    assert rows[0u64].api_resource == "applications.argoproj.io" && rows[0u64].is_app == false
+    assert rows[0u64].status is .Healthy && rows[0u64].status_text == "Synced"
+    assert rows[1u64].status is .Failed && rows[1u64].status_text == "Degraded"
+    assert rows[2u64].status is .Neutral && rows[2u64].status_text == "Present"
+    assert rows[3u64].status is .Healthy && rows[3u64].status_text == "Running"
+    assert rows[3u64].api_resource == "applications.argoproj.io"
+    assert parse_custom_resources("bad-line\n", test_now()).is_empty()
+}
+
+test "custom resource delete and edit target the api resource name" {
+    let r = extra_row("shop-web", "Application", "shop", "—", "Synced", .Healthy, "1m")
+    r.api_resource = "applications.argoproj.io"
+    let args = delete_live_args(r)
+    assert args[0u64] == "delete" && args[1u64] == "applications.argoproj.io/shop-web" && args[2u64] == "-n" && args[3u64] == "shop"
+    let edit = edit_yaml_spawn_args("prod-eu", "Application", "shop-web", "shop", "applications.argoproj.io")
+    assert edit[3u64] == "applications.argoproj.io/shop-web"
+}
+
+test "scaling helpers target scalable workloads with the requested replica count" {
+    assert can_scale_live("Deployment") && can_scale_live("StatefulSet") && can_scale_live("ReplicaSet")
+    assert !can_scale_live("DaemonSet") && !can_scale_live("Pod") && !can_scale_live("Application")
+    let r = extra_row("web", "Deployment", "shop", "2/2", "Available", .Healthy, "1m")
+    let args = scale_live_args(r, 4u64)
+    assert args[0u64] == "scale" && args[1u64] == "deployment/web" && args[2u64] == "--replicas=4"
+    assert args[3u64] == "-n" && args[4u64] == "shop"
+}
+
+test "port forward args and script run kubectl port-forward on localhost" {
+    assert can_port_forward_live("Pod") && can_port_forward_live("Service") && can_port_forward_live("Deployment")
+    assert !can_port_forward_live("ConfigMap")
+    let args = port_forward_args("Service", "web", "shop", 8080u64, 80u64)
+    assert args[0u64] == "port-forward" && args[1u64] == "service/web" && args[2u64] == "-n" && args[3u64] == "shop"
+    assert args[4u64] == "8080:80" && args[5u64] == "--address=127.0.0.1"
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-pf-test")
+        let script = port_forward_script("kubectl", "/tmp/kc", "demo", 42u64, args)
+        assert script.contains("KUBECONFIG='/tmp/kc'")
+        assert script.contains("'port-forward' 'service/web'")
+        assert script.contains("/tmp/plexus-pf-test/jobs/42.fwd.out")
+        assert script.contains("/tmp/plexus-pf-test/jobs/42.fwd.status")
+    }
+}
+
 test "settings JSON round-trips zoom, window size, and column widths with legacy defaults" {
     let encoded = std.json.encode(PersistedSettings {
         kubeconfig: "/tmp/kind config"
@@ -371,6 +420,20 @@ test "kubeconfig lists normalize, dedupe, join, split, and persist in order" {
         let cleared = load_persisted_settings()
         assert cleared.kubeconfigs.is_empty() && cleared.kubeconfig.is_empty() && cleared.context.is_empty()
     }
+}
+
+test "kubeconfig paths move to new positions while preserving the rest of the order" {
+    let base: Vec<str> = ["/tmp/a", "/tmp/b", "/tmp/c"]
+    let down = move_kubeconfig_path(base.clone(), 0u64, 2u64)
+    assert down.len() == 3u64 && down[0u64] == "/tmp/b" && down[1u64] == "/tmp/c" && down[2u64] == "/tmp/a"
+    let up = move_kubeconfig_path(base.clone(), 2u64, 0u64)
+    assert up[0u64] == "/tmp/c" && up[1u64] == "/tmp/a" && up[2u64] == "/tmp/b"
+    let middle = move_kubeconfig_path(base.clone(), 0u64, 1u64)
+    assert middle[0u64] == "/tmp/b" && middle[1u64] == "/tmp/a" && middle[2u64] == "/tmp/c"
+    let same = move_kubeconfig_path(base.clone(), 1u64, 1u64)
+    assert same[0u64] == "/tmp/a" && same[1u64] == "/tmp/b" && same[2u64] == "/tmp/c"
+    let out_of_range = move_kubeconfig_path(base.clone(), 0u64, 9u64)
+    assert out_of_range[0u64] == "/tmp/a" && out_of_range[2u64] == "/tmp/c"
 }
 
 test "window size and column widths persist across other settings updates" {
@@ -532,11 +595,13 @@ test "terminal spawn argv passes context and resource names literally" {
     assert shell[0u64] == "--context" && shell[1u64] == "kind dev"
     assert shell[2u64] == "exec" && shell[3u64] == "-it" && shell[4u64] == "web-abc-123"
     assert shell[5u64] == "-n" && shell[6u64] == "shop" && shell[7u64] == "--" && shell[8u64] == "sh"
-    let edit = edit_yaml_spawn_args("prod-eu", "Deployment", "web", "shop")
+    let edit = edit_yaml_spawn_args("prod-eu", "Deployment", "web", "shop", "")
     assert edit.len() == 6u64
     assert edit[0u64] == "--context" && edit[1u64] == "prod-eu"
     assert edit[2u64] == "edit" && edit[3u64] == "deployment/web"
     assert edit[4u64] == "-n" && edit[5u64] == "shop"
+    let custom = edit_yaml_spawn_args("prod-eu", "Application", "shop-app", "shop", "applications.argoproj.io")
+    assert custom[3u64] == "applications.argoproj.io/shop-app"
 }
 
 test "service selector matching and event parsing handle real API shapes" {
@@ -767,6 +832,26 @@ test "snapshot job merges metadata-only secrets and tolerates secret list failur
         std.sys.Fs.write(p2.status, std.bytes.of_str("0 0 0 0 0 1 1 1"))?
         let snap2 = match finish_snapshot_job(6u64, test_now(), "kubectl") { .Ok(x) => x, .Err(_) => { assert false; return } }
         assert snap2.resources.len() == 1u64 && snap2.resources[0u64].kind == "ConfigMap"
+    }
+}
+
+test "snapshot job appends custom resource rows with their api resource name" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-snap-custom")
+        std.sys.Fs.make_dir_all("/tmp/plexus-snap-custom/jobs")?
+        let meta = r#"{"kind":"List","items":[{"kind":"Namespace","metadata":{"name":"shop"}}]}"#
+        let work = r#"{"kind":"List","items":[]}"#
+        let payload = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"argoproj.io/v1alpha1","kind":"Application","metadata":{"name":"shop-web","namespace":"shop","creationTimestamp":"2026-12-30T11:30:00Z"},"status":{"conditions":[{"type":"Ready","status":"True","reason":"Synced"}]}}]}"#
+        let custom = "applications.argoproj.io\t${payload}\n"
+        std.sys.Fs.write("/tmp/plexus-snap-custom/jobs/8.snap.meta", std.bytes.of_str(meta))?
+        std.sys.Fs.write("/tmp/plexus-snap-custom/jobs/8.snap.work", std.bytes.of_str(work))?
+        std.sys.Fs.write("/tmp/plexus-snap-custom/jobs/8.snap.custom", std.bytes.of_str(custom))?
+        std.sys.Fs.write("/tmp/plexus-snap-custom/jobs/8.snap.status", std.bytes.of_str("0 0 0 0 0 1 1 0"))?
+        let snap = match finish_snapshot_job(8u64, test_now(), "kubectl") { .Ok(x) => x, .Err(_) => { assert false; return } }
+        assert snap.resources.len() == 1u64
+        assert snap.resources[0u64].kind == "Application" && snap.resources[0u64].name == "shop-web"
+        assert snap.resources[0u64].api_resource == "applications.argoproj.io"
+        assert snap.resources[0u64].status is .Healthy && snap.resources[0u64].status_text == "Synced"
     }
 }
 

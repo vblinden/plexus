@@ -24,6 +24,7 @@ fn lucide_name(name: str) -> str {
         "exclamationmark.circle.fill" => "circle-alert",
         "exclamationmark.triangle.fill" => "triangle-alert",
         "folder.fill" => "folder-open",
+        "grip" => "grip-vertical",
         "info.circle" => "info",
         "info.circle.fill" => "info",
         "largecircle.fill.circle" => "circle-dot",
@@ -189,6 +190,15 @@ fn lucide_paint(mut c: ui.canvas.Ctx, raw_name: str, box_pt: f32, pt: f32, ink: 
         lucide_polyline(mut c, [15.0, 6.0, 12.7, 6.3, 10.5, 7.2, 8.6, 8.6, 7.2, 10.5, 6.3, 12.7, 6.0, 15.0, 6.0, 3.0], scale, off, st)
         lucide_polyline(mut c, [21.0, 6.0, 20.9, 6.8, 20.6, 7.5, 20.1, 8.1, 19.5, 8.6, 18.8, 8.9, 18.0, 9.0, 17.2, 8.9, 16.5, 8.6, 15.9, 8.1, 15.4, 7.5, 15.1, 6.8, 15.0, 6.0, 15.1, 5.2, 15.4, 4.5, 15.9, 3.9, 16.5, 3.4, 17.2, 3.1, 18.0, 3.0, 18.8, 3.1, 19.5, 3.4, 20.1, 3.9, 20.6, 4.5, 20.9, 5.2, 21.0, 6.0], scale, off, st)
         lucide_polyline(mut c, [9.0, 18.0, 8.9, 18.8, 8.6, 19.5, 8.1, 20.1, 7.5, 20.6, 6.8, 20.9, 6.0, 21.0, 5.2, 20.9, 4.5, 20.6, 3.9, 20.1, 3.4, 19.5, 3.1, 18.8, 3.0, 18.0, 3.1, 17.2, 3.4, 16.5, 3.9, 15.9, 4.5, 15.4, 5.2, 15.1, 6.0, 15.0, 6.8, 15.1, 7.5, 15.4, 8.1, 15.9, 8.6, 16.5, 8.9, 17.2, 9.0, 18.0], scale, off, st)
+        return
+    }
+    if name == "grip-vertical" {
+        lucide_polyline(mut c, [9.0, 5.0, 9.0, 5.0], scale, off, st)
+        lucide_polyline(mut c, [9.0, 12.0, 9.0, 12.0], scale, off, st)
+        lucide_polyline(mut c, [9.0, 19.0, 9.0, 19.0], scale, off, st)
+        lucide_polyline(mut c, [15.0, 5.0, 15.0, 5.0], scale, off, st)
+        lucide_polyline(mut c, [15.0, 12.0, 15.0, 12.0], scale, off, st)
+        lucide_polyline(mut c, [15.0, 19.0, 15.0, 19.0], scale, off, st)
         return
     }
     if name == "history" {

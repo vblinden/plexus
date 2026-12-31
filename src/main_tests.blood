@@ -1024,7 +1024,7 @@ test "logs drag selects a line range across wrapped rows and Select All covers a
 
 test "log layout wraps long lines into fixed-height visual rows and chunks round-trip" {
     let body = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
-    let d = base_detail("Deployment", "web", "shop", .Logs)
+    let d = base_detail("Deployment", "web", "shop", "", .Logs)
     d.logs = ["[pod/web-0/main] ${body}", "[pod/web-0/main] short"]
     let cw = 700.0f32
     let (rows, chunks, mc) = compute_log_rows(d, cw)
@@ -1041,7 +1041,7 @@ test "log layout wraps long lines into fixed-height visual rows and chunks round
 }
 
 test "log stream key changes with pod, resource, selector, and context" {
-    let d = base_detail("Deployment", "web", "shop", .Logs)
+    let d = base_detail("Deployment", "web", "shop", "", .Logs)
     d.selector = [("app", "web")]
     let base_key = log_stream_key_for("/tmp/kube", "kind-dev", d.clone())
     assert base_key == log_stream_key_for("/tmp/kube", "kind-dev", d.clone())
@@ -1056,7 +1056,7 @@ test "log stream key changes with pod, resource, selector, and context" {
 }
 
 test "log stream reconnect switches from tail to since-time resume args" {
-    let d = base_detail("Deployment", "web", "shop", .Logs)
+    let d = base_detail("Deployment", "web", "shop", "", .Logs)
     d.selector = [("app", "web")]
     let initial = log_stream_args_for(d.clone(), "")
     assert initial.contains("--tail=500") && initial.contains("--timestamps=true")
@@ -1072,7 +1072,7 @@ test "live log stream strips timestamps, keeps all lines, and advances since-tim
         std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-log-resume")
         std.sys.Fs.make_dir_all("/tmp/plexus-log-resume/jobs")?
         let s = live_refresh_state()
-        let d = base_detail("Deployment", "web", "shop", .Logs)
+        let d = base_detail("Deployment", "web", "shop", "", .Logs)
         d.detail_loaded = true
         d.logs_loaded = true
         s.details.push(d.clone())
@@ -2044,4 +2044,168 @@ test "fixed metrics timer samples metrics, updates usage, and marks metrics unav
             .None => assert false
         }
     }
+}
+
+
+test "ui: dragging a kubeconfig row reorders the merged list" {
+    let s = initial_state()
+    s.kubeconfig_paths = ["/tmp/a.yaml", "/tmp/b.yaml", "/tmp/c.yaml"]
+    s.kubeconfig_path = kubeconfig_env_value(s.kubeconfig_paths)
+    s.contexts = [
+        test_context("kind", "kind", "https://127.0.0.1:6443", "default"),
+        test_context("prod", "prod", "https://prod.example", "shop"),
+    ]
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.settings_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let list = ui.key("root").child("settings_layer").child("center").child("panel").child("settings_content").child("settings_body").child("settings_scroll").child("settings_list")
+    let row0 = list.child("settings_file").index(0u64)
+    let r0 = match w.rect_of(row0) { .Some(x) => x, .None => { assert false; return } }
+    let gx = r0.x + 16.0
+    let gy = r0.y + r0.h * 0.5
+    w.input_with(mut s, .Move { x: gx, y: gy }, draw, test_on)
+    w.input_with(mut s, .Down { x: gx, y: gy }, draw, test_on)
+    assert s.kube_drag_ix == 0u64 && s.kube_drag_to == 0u64
+    w.input_with(mut s, .Move { x: gx, y: gy + 125.0 }, draw, test_on)
+    assert s.kube_drag_to == 2u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Up { x: gx, y: gy + 125.0 }, draw, test_on)
+    assert s.kube_drag_ix == std.u64.MAX && s.kube_drag_to == std.u64.MAX
+    assert s.kubeconfig_paths.len() == 3u64
+    assert s.kubeconfig_paths[0u64] == "/tmp/b.yaml" && s.kubeconfig_paths[1u64] == "/tmp/c.yaml" && s.kubeconfig_paths[2u64] == "/tmp/a.yaml"
+    assert s.kubeconfig_path == "/tmp/b.yaml:/tmp/c.yaml:/tmp/a.yaml"
+
+    // Drag the last row back to the top.
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let row2 = list.child("settings_file").index(2u64)
+    let r2 = match w.rect_of(row2) { .Some(x) => x, .None => { assert false; return } }
+    let gx2 = r2.x + 16.0
+    let gy2 = r2.y + r2.h * 0.5
+    w.input_with(mut s, .Down { x: gx2, y: gy2 }, draw, test_on)
+    assert s.kube_drag_ix == 2u64
+    w.input_with(mut s, .Move { x: gx2, y: gy2 - 125.0 }, draw, test_on)
+    assert s.kube_drag_to == 0u64
+    w.input_with(mut s, .Up { x: gx2, y: gy2 - 125.0 }, draw, test_on)
+    assert s.kubeconfig_paths[0u64] == "/tmp/a.yaml" && s.kubeconfig_paths[1u64] == "/tmp/b.yaml" && s.kubeconfig_paths[2u64] == "/tmp/c.yaml"
+}
+
+
+test "ui: live detail exposes scale and port forward actions with working prompts" {
+    let s = live_refresh_state()
+    let ix = demo_web_ix(s)
+    send(mut s, .OpenDetailTab { ix, tab: .Overview })
+    s.details[0u64].detail_loaded = true
+    s.details[0u64].age = "2d"
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let more = ui.key("root").child("shell").child("main").child("detail_scroll").child("detail_inner").child("detail_head").child("head_right").child("detail_more")
+    assert w.rect_of(more) is .Some(_)
+    w.input_with(mut s, .Activate { id: more }, draw, test_on)
+    assert s.detail_menu
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let menu = ui.key("root").child("detail_menu_layer").child("anchor").child("panel")
+    assert w.rect_of(menu.child("dm_scale")) is .Some(_)
+    assert w.rect_of(menu.child("dm_forward")) is .Some(_)
+    w.input_with(mut s, .Activate { id: menu.child("dm_scale") }, draw, test_on)
+    assert s.scale_ix == ix && !s.detail_menu
+    assert s.scale_value == "${resource_replicas_hint(s.resources[ix].clone())}"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let panel = ui.key("root").child("scale_layer").child("center").child("panel")
+    assert w.rect_of(panel.child("scale_field").child("field")) is .Some(_)
+    assert w.rect_of(panel.child("buttons").child("confirm_scale")) is .Some(_)
+    send(mut s, .ScaleValueChanged { text: "4" })
+    assert s.scale_value == "4"
+    send(mut s, .CloseScale)
+    assert s.scale_ix == std.u64.MAX
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(more) is .Some(_)
+
+    w.input_with(mut s, .Activate { id: more }, draw, test_on)
+    assert s.detail_menu
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(menu.child("dm_forward")) is .Some(_)
+    w.input_with(mut s, .Activate { id: menu.child("dm_forward") }, draw, test_on)
+    assert s.pf_ix == ix && s.pf_local == "8080" && s.pf_remote == "80"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let pf_panel = ui.key("root").child("port_forward_layer").child("center").child("panel")
+    assert w.rect_of(pf_panel.child("pf_fields").child("local_col").child("local").child("field")) is .Some(_)
+    assert w.rect_of(pf_panel.child("pf_fields").child("remote_col").child("remote").child("field")) is .Some(_)
+    send(mut s, .PortForwardLocal { text: "9090" })
+    send(mut s, .PortForwardRemote { text: "8081" })
+    assert s.pf_local == "9090" && s.pf_remote == "8081"
+    send(mut s, .ClosePortForwardPrompt)
+    assert s.pf_ix == std.u64.MAX
+
+    // The manager layer lists an active forward with a stop control.
+    s.port_forwards.push(PortForward {
+        id: 777u64
+        pid: 0u32
+        kind: "Service"
+        name: "web"
+        ns: "shop"
+        context: "demo"
+        local_port: 8080u64
+        remote_port: 80u64
+        state: 1u8
+        error: ""
+        started_ns: 1u64
+    })
+    send(mut s, .OpenForwards)
+    assert s.forwards_open
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let fpanel = ui.key("root").child("forwards_layer").child("center").child("panel")
+    let row = fpanel.child("forwards_scroll").child("forwards_list").child("forward_row").index(0u64)
+    assert w.rect_of(row.child("forward_stop")) is .Some(_)
+    send(mut s, .CloseForwards)
+    assert !s.forwards_open
+}
+
+test "port forward polling marks active and failed states and stops cleanly" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-pf-poll")
+        std.sys.Fs.make_dir_all("/tmp/plexus-pf-poll/jobs")?
+        let s = live_refresh_state()
+        s.port_forwards.push(PortForward {
+            id: 777u64
+            pid: 0u32
+            kind: "Service"
+            name: "web"
+            ns: "shop"
+            context: "demo"
+            local_port: 8080u64
+            remote_port: 80u64
+            state: 0u8
+            error: ""
+            started_ns: 1u64
+        })
+        let p = port_forward_paths(777u64)
+        std.sys.Fs.write(p.out, std.bytes.of_str("Forwarding from 127.0.0.1:8080 -> 80\n"))?
+        let cmds = ui.Cmds.new<Msg>()
+        poll_port_forward(mut s, 777u64, mut cmds)
+        assert s.port_forwards[0u64].state == 1u8 && s.port_forwards[0u64].error.is_empty()
+        std.sys.Fs.write(p.err, std.bytes.of_str("bind: address already in use\n"))?
+        std.sys.Fs.write(p.status, std.bytes.of_str("1"))?
+        let cmds2 = ui.Cmds.new<Msg>()
+        poll_port_forward(mut s, 777u64, mut cmds2)
+        assert s.port_forwards[0u64].state == 2u8 && s.port_forwards[0u64].error.contains("address already in use")
+        assert s.port_forwards[0u64].pid == 0u32
+        let cmds3 = ui.Cmds.new<Msg>()
+        stop_port_forward_from_ui(mut s, 777u64, mut cmds3)
+        assert s.port_forwards.is_empty()
+    }
+}
+
+test "custom resource detail jobs and delete use the api resource name" {
+    let args = live_detail_job_args("Application", "shop-web", "shop", "applications.argoproj.io")
+    assert args.0[0u64] == "get" && args.0[1u64] == "applications.argoproj.io/shop-web" && args.0[2u64] == "-n" && args.0[3u64] == "shop"
+    let builtin = live_detail_job_args("Deployment", "web", "shop", "")
+    assert builtin.0[1u64] == "deployment/web"
 }

@@ -7,6 +7,9 @@ const SIDEBAR_W: f32 = 396.0
 const WATCH_TICK_MS: i64 = 150i64
 const WATCH_RETRY_MS: i64 = 5000i64
 const METRICS_REFRESH_MS: i64 = 5000i64
+const KUBECONFIG_ROW_PITCH: f32 = 60.0f32
+const PORT_FORWARD_POLL_MS: i64 = 250i64
+const PORT_FORWARD_START_TIMEOUT_NS: u64 = 4_000_000_000u64
 const METRICS_POLL_MS: i64 = 55i64
 const METRICS_WATCHDOG_NS: u64 = 5_000_000_000u64
 const LIVE_POLL_POLL_MS: i64 = 55i64
@@ -74,6 +77,7 @@ pub struct DetailView {
     kind: str
     name: str
     ns: str
+    api_resource: str
     tab: DetailTab
     age: str
     images: Vec<ImageEntry>
@@ -120,6 +124,21 @@ pub struct PendingAction {
     name: str
     kind: str
     ns: str
+    replicas: u64 = 0u64
+}
+
+pub struct PortForward {
+    id: u64
+    pid: u32
+    kind: str
+    name: str
+    ns: str
+    context: str
+    local_port: u64
+    remote_port: u64
+    state: u8
+    error: str
+    started_ns: u64
 }
 
 /// One shell or edit session tab backed by `ui.terminal.PaneState` and a hot-boxed
@@ -171,6 +190,15 @@ pub struct AppState {
     sort_desc: bool
     selected: Option<u64>
     confirm_delete: bool
+    scale_ix: u64
+    scale_value: str
+    scale_error: str
+    port_forwards: Vec<PortForward>
+    forwards_open: bool
+    pf_ix: u64
+    pf_local: str
+    pf_remote: str
+    pf_error: str
     cluster_menu: bool
     notice: Option<Notice>
     notice_id: u64
@@ -187,6 +215,8 @@ pub struct AppState {
     settings_open: bool
     settings_error: str
     settings_section: u64
+    kube_drag_ix: u64
+    kube_drag_to: u64
     contexts: Vec<KubeContext>
     selected_context: u64
     live_summary: Option<LiveSummary>
@@ -307,6 +337,19 @@ pub enum Msg {
     RequestDelete
     CancelDelete
     ConfirmDelete
+    RequestScale { ix: u64 }
+    CloseScale
+    ScaleValueChanged { text: str }
+    ConfirmScale
+    RequestPortForward { ix: u64 }
+    ClosePortForwardPrompt
+    PortForwardLocal { text: str }
+    PortForwardRemote { text: str }
+    ConfirmPortForward
+    OpenForwards
+    CloseForwards
+    StopPortForward { id: u64 }
+    PollPortForward { id: u64 }
     HistoryBack
     HistoryForward
     ToggleClusterMenu
@@ -384,6 +427,7 @@ pub enum Msg {
     SettingsAddKubeconfig
     SettingsRemoveKubeconfig { ix: u64 }
     SettingsSection { ix: u64 }
+    KubeconfigDrag { ix: u64, phase: u8, dy: f32 }
     ZoomIn
     ZoomOut
     ZoomReset
@@ -405,6 +449,15 @@ fn blank_state() -> AppState {
         sort_desc: true
         selected: .None
         confirm_delete: false
+        scale_ix: std.u64.MAX
+        scale_value: ""
+        scale_error: ""
+        port_forwards: []
+        forwards_open: false
+        pf_ix: std.u64.MAX
+        pf_local: "8080"
+        pf_remote: "80"
+        pf_error: ""
         cluster_menu: false
         notice: .None
         notice_id: 0u64
@@ -421,6 +474,8 @@ fn blank_state() -> AppState {
         settings_open: false
         settings_error: ""
         settings_section: 0u64
+        kube_drag_ix: std.u64.MAX
+        kube_drag_to: std.u64.MAX
         contexts: []
         selected_context: 0u64
         live_summary: .None
@@ -572,6 +627,12 @@ fn enter_demo(mut s: AppState) {
     s.settings_open = false
     s.settings_error = ""
     s.settings_section = 0u64
+    s.kube_drag_ix = std.u64.MAX
+    s.kube_drag_to = std.u64.MAX
+    s.port_forwards.clear()
+    s.forwards_open = false
+    s.pf_ix = std.u64.MAX
+    s.pf_error = ""
     s.contexts.clear()
     s.selected_context = 0u64
     s.live_summary = .None
@@ -1132,7 +1193,10 @@ fn sidebar(mut v: ui.View<Msg>, s: AppState) {
 
         })
         let foot_pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 12.0 } })
-        v.col("sidebar_footer", ui.Box { w: .Fill, h: .Hug, style: foot_pad }, |mut v| {
+        v.col("sidebar_footer", ui.Box { w: .Fill, h: .Hug, style: foot_pad, gap: 2.0 }, |mut v| {
+            let pf_count = s.port_forwards.len()
+            let pf_label = if pf_count > 0u64 { "Port forwards · ${pf_count}" } else { "Port forwards" }
+            nav_row(mut v, "nav_forwards", "network", pf_label, s.forwards_open, .OpenForwards)
             nav_row(mut v, "nav_settings", "settings", "Settings", s.settings_open, .OpenSettings)
         })
     })
@@ -1877,6 +1941,473 @@ fn confirm_layer(mut v: ui.View<Msg>, name: str, cluster_name: str, live: bool) 
             }
         })
     }
+}
+
+fn resource_replicas_hint(r: Resource) -> u64 {
+    let text = r.pods.trim()
+    let pos = text.find("/") catch { NotFound {} => std.u64.MAX }
+    let target = if pos != std.u64.MAX {
+        if pos + 1u64 < text.len() { "${text[pos + 1u64..]}" } else { text.clone() }
+    } else {
+        text.clone()
+    }
+    std.text.parse_u64(target.trim().clone()) catch {
+        std.Malformed { .. } => 1u64,
+        std.Overflow { .. } => 1u64,
+    }
+}
+
+fn scale_field(mut v: ui.View<Msg>, value: str, error: str) {
+    let fid = v.scope_id().child("field")
+    let outer_st = v.style(ui.Style {
+        bg: .Some(field_bg())
+        border_w: 1.0
+        border: .Some(if error.is_empty() { border_soft() } else { red().with_alpha(0.55) })
+        pressed_border: .Some(if error.is_empty() { c(0x5c5c63) } else { red() })
+        radius: 8.0
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        focus_for: fid
+    })
+    v.row("scale_field", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, style: outer_st, align: .Center, gap: 6.0 }) { mut v =>
+        let font = ui.Font.sized(14.0, FACE_OPENMONO)
+        let field_st = v.style(ui.Style { bg: .Some(clear()), color: .Some(text_primary()), font, pad: ui.Insets.zero() })
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, font: .Some(font), style: field_st }
+        v.field("field", "Replicas", value, spec, |move next| .ScaleValueChanged { text: move next })
+    }
+}
+
+fn scale_layer(mut v: ui.View<Msg>, s: AppState) {
+    if s.scale_ix >= s.resources.len() {
+        return
+    }
+    let r = s.resources[s.scale_ix].clone()
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.56)) })
+    v.stack("scale_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseScale)
+        v.key(.Enter, ui.Mods {}, .ConfirmScale)
+        let scrim_st = v.style(ui.Style { bg: .Some(clear()) })
+        v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
+        v.on_click(.CloseScale)
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }, |mut v| {
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c(0x252528))
+                border_w: 1.0
+                border: .Some(c(0x3d3d41))
+                radius: 12.0
+                pad: ui.Insets.all(20.0)
+                shadow_blur: 30.0
+                shadow_dy: 10.0
+                shadow_alpha: 0.42
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, style: panel_st, gap: 13.0 }) { mut v =>
+                v.row("title_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    let mark_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c(0x252528), blue(), 0.16)), corners: .Circle })
+                    v.row("mark", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: mark_st, align: .Center, justify: .Center }) { mut v =>
+                        lucide_icon(mut v, "icon", "chart.bar", 17.0, 13.5, 1u8, ui.IconTint.Color { color: blue() })
+                    }
+                    v.col("title_text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        let ts = txt(mut v, 16.0, ui.FACE_SEMIBOLD, text_primary())
+                        v.text("title", "Scale ${r.kind}", ts)
+                        let ss = txt(mut v, 12.8, ui.FACE_REGULAR, text_muted())
+                        let shown = ellipsize(mut v, "${r.name} · ${r.ns}", ui.Font.sized(12.8, ui.FACE_REGULAR), 260.0)
+                        v.text("sub", shown, ss)
+                    }
+                }
+                let body = "Set the desired number of replicas. Plexus runs kubectl scale and refreshes the cluster after the request completes."
+                let bs = txt(mut v, 13.0, ui.FACE_REGULAR, text_secondary())
+                v.text("body", body, bs)
+                if !s.scale_error.is_empty() {
+                    let es = txt(mut v, 12.5, ui.FACE_REGULAR, red())
+                    v.text("error", s.scale_error, es)
+                }
+                scale_field(mut v, s.scale_value, s.scale_error)
+                v.row("buttons", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                    action_button(mut v, "cancel_scale", "Cancel", "", .Neutral, .CloseScale)
+                    action_button(mut v, "confirm_scale", "Scale", "chart.bar", .Neutral, .ConfirmScale)
+                }
+            }
+        })
+    }
+}
+
+fn parse_port_text(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() {
+        return .None
+    }
+    let port = std.text.parse_u64(t) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if port >= 1u64 && port <= 65535u64 { .Some(port) } else { .None }
+}
+
+fn port_forward_index(s: AppState, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < s.port_forwards.len() {
+        if s.port_forwards[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn next_forward_local_port(s: AppState) -> u64 {
+    let port = 8080u64
+    loop {
+        let used = false
+        for i in 0..s.port_forwards.len() {
+            let f = s.port_forwards[i]
+            if f.local_port == port && f.state != 2u64 {
+                used = true
+                break
+            }
+        }
+        if !used {
+            return port
+        }
+        port += 1u64
+        if port > 65535u64 {
+            return 8080u64
+        }
+    }
+}
+
+fn confirm_port_forward(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ix = s.pf_ix
+    if ix >= s.resources.len() || s.cluster_ix >= s.contexts.len() {
+        s.pf_ix = std.u64.MAX
+        return
+    }
+    let r = s.resources[ix].clone()
+    if !can_port_forward_live(r.kind.clone()) {
+        s.pf_error = "This resource type can't be port-forwarded."
+        return
+    }
+    let local_port = match parse_port_text(s.pf_local.clone()) {
+        .Some(p) => p
+        .None => {
+            s.pf_error = "Enter a local port between 1 and 65535."
+            return
+        }
+    }
+    let remote_port = match parse_port_text(s.pf_remote.clone()) {
+        .Some(p) => p
+        .None => {
+            s.pf_error = "Enter a remote port between 1 and 65535."
+            return
+        }
+    }
+    for i in 0..s.port_forwards.len() {
+        let f = s.port_forwards[i]
+        if f.local_port == local_port && f.state != 2u64 {
+            s.pf_error = "Local port ${local_port} is already used by another forward."
+            return
+        }
+    }
+    let ctx = match s.contexts.get_cloned(s.cluster_ix) {
+        .Some(c) => c
+        .None => {
+            s.pf_error = "Cluster context is no longer available."
+            return
+        }
+    }
+    let program = kubectl_program()
+    let kc = s.kubeconfig_path.clone()
+    let args = port_forward_args(r.kind.clone(), r.name.clone(), r.ns.clone(), local_port, remote_port)
+    let id = next_live_job_id(mut s)
+    match spawn_port_forward(program, kc, ctx.name.clone(), id, args) {
+        .Ok(pid) => {
+            s.port_forwards.push(PortForward {
+                id
+                pid
+                kind: r.kind.clone()
+                name: r.name.clone()
+                ns: r.ns.clone()
+                context: ctx.name
+                local_port
+                remote_port
+                state: 0u8
+                error: ""
+                started_ns: std.sys.Clock.now()
+            })
+            s.pf_ix = std.u64.MAX
+            s.pf_local = ""
+            s.pf_remote = ""
+            s.pf_error = ""
+            show_notice(mut s, "Port-forwarding localhost:${local_port} → ${r.name}:${remote_port}.", .Info, mut cmds)
+            cmds.after(std.time.millis(PORT_FORWARD_POLL_MS), .PollPortForward { id })
+        }
+        .Err(err) => {
+            s.pf_error = err
+        }
+    }
+}
+
+fn poll_port_forward(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let idx = match port_forward_index(s, id) {
+        .Some(x) => x
+        .None => return
+    }
+    if port_forward_done(id) {
+        let exit = match read_port_forward_exit(id) {
+            .Some(x) => x
+            .None => PortForwardExit { code: 1u64, err: "", out: "" }
+        }
+        let f = s.port_forwards.remove(idx) catch { NotFound {} => return }
+        let pid = f.pid
+        let program = kubectl_program()
+        f.state = 2u8
+        f.pid = 0u32
+        if exit.code == 0u64 {
+            f.error = if exit.err.is_empty() { "Forward ended." } else { exit.err.clone() }
+        } else {
+            f.error = live_job_error(program, exit.code, exit.err, exit.out)
+        }
+        let _ = try { s.port_forwards.insert(idx, move f)?; true } catch { NotFound {} => false }
+        let _ = pid
+        remove_port_forward_files(id)
+        return
+    }
+    let (out, err) = read_port_forward_output(id)
+    let active = out.contains("Forwarding from")
+    let f = s.port_forwards.remove(idx) catch { NotFound {} => return }
+    let timed_out = false
+    if active {
+        if f.state == 0u8 {
+            f.state = 1u8
+            f.error = ""
+        }
+    } else if f.state == 0u8 && f.started_ns != 0u64 {
+        let now = std.sys.Clock.now()
+        if now >= f.started_ns && now - f.started_ns >= PORT_FORWARD_START_TIMEOUT_NS {
+            f.state = 2u8
+            f.error = if err.is_empty() { "Port forward did not start." } else { err.clone() }
+            timed_out = true
+        }
+    }
+    let still_starting = f.state == 0u8
+    let pid = f.pid
+    let _ = try { s.port_forwards.insert(idx, move f)?; true } catch { NotFound {} => false }
+    if timed_out {
+        stop_port_forward(id, pid)
+    }
+    if still_starting {
+        cmds.after(std.time.millis(PORT_FORWARD_POLL_MS), .PollPortForward { id })
+    }
+}
+
+fn stop_port_forward_from_ui(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let idx = match port_forward_index(s, id) {
+        .Some(x) => x
+        .None => return
+    }
+    let f = s.port_forwards.remove(idx) catch { NotFound {} => return }
+    stop_port_forward(id, f.pid)
+    show_notice(mut s, "Stopped port forward to ${f.name}.", .Info, mut cmds)
+}
+
+fn stop_all_port_forwards(mut s: AppState) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let n = s.port_forwards.len()
+    let i = 0u64
+    while i < n {
+        let f = s.port_forwards.remove(0u64) catch { NotFound {} => break }
+        stop_port_forward(f.id, f.pid)
+        i += 1u64
+    }
+    s.port_forwards.clear()
+    s.forwards_open = false
+}
+
+fn port_forward_field(mut v: ui.View<Msg>, key: str, label: str, value: str, is_local: bool) {
+    let fid = v.scope_id().child("field")
+    let outer_st = v.style(ui.Style {
+        bg: .Some(field_bg())
+        border_w: 1.0
+        border: .Some(border_soft())
+        pressed_border: .Some(c(0x5c5c63))
+        radius: 8.0
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        focus_for: fid
+    })
+    v.col("${key}_col", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+        let ls = txt(mut v, 12.0, ui.FACE_MEDIUM, text_muted())
+        v.text("label", label, ls)
+        v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, style: outer_st, align: .Center, gap: 6.0 }, |mut v| {
+            let font = ui.Font.sized(14.0, FACE_OPENMONO)
+            let field_st = v.style(ui.Style { bg: .Some(clear()), color: .Some(text_primary()), font, pad: ui.Insets.zero() })
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, font: .Some(font), style: field_st }
+            if is_local {
+                v.field("field", label, value, spec, |move next| .PortForwardLocal { text: move next })
+            } else {
+                v.field("field", label, value, spec, |move next| .PortForwardRemote { text: move next })
+            }
+        })
+    })
+}
+
+fn port_forward_prompt_layer(mut v: ui.View<Msg>, s: AppState) {
+    if s.pf_ix >= s.resources.len() {
+        return
+    }
+    let r = s.resources[s.pf_ix].clone()
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.56)) })
+    v.stack("port_forward_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, .ClosePortForwardPrompt)
+        v.key(.Enter, ui.Mods {}, .ConfirmPortForward)
+        let scrim_st = v.style(ui.Style { bg: .Some(clear()) })
+        v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
+        v.on_click(.ClosePortForwardPrompt)
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }, |mut v| {
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c(0x252528))
+                border_w: 1.0
+                border: .Some(c(0x3d3d41))
+                radius: 12.0
+                pad: ui.Insets.all(20.0)
+                shadow_blur: 30.0
+                shadow_dy: 10.0
+                shadow_alpha: 0.42
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, style: panel_st, gap: 13.0 }, |mut v| {
+                v.row("title_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }, |mut v| {
+                    let mark_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c(0x252528), blue(), 0.16)), corners: .Circle })
+                    v.row("mark", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: mark_st, align: .Center, justify: .Center }, |mut v| {
+                        lucide_icon(mut v, "icon", "network", 17.0, 13.5, 1u8, ui.IconTint.Color { color: blue() })
+                    })
+                    v.col("title_text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        let ts = txt(mut v, 16.0, ui.FACE_SEMIBOLD, text_primary())
+                        v.text("title", "Port forward", ts)
+                        let ss = txt(mut v, 12.8, ui.FACE_REGULAR, text_muted())
+                        let shown = ellipsize(mut v, "${r.kind}/${r.name} · ${r.ns}", ui.Font.sized(12.8, ui.FACE_REGULAR), 260.0)
+                        v.text("sub", shown, ss)
+                    })
+                })
+                let body = "Forward a local port to this resource through kubectl. The forward listens on 127.0.0.1 only."
+                let bs = txt(mut v, 13.0, ui.FACE_REGULAR, text_secondary())
+                v.text("body", body, bs)
+                if !s.pf_error.is_empty() {
+                    let es = txt(mut v, 12.5, ui.FACE_REGULAR, red())
+                    v.text("error", s.pf_error, es)
+                }
+                v.row("pf_fields", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 12.0 }, |mut v| {
+                    port_forward_field(mut v, "local", "Local port", s.pf_local, true)
+                    port_forward_field(mut v, "remote", "Remote port", s.pf_remote, false)
+                })
+                v.row("buttons", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }, |mut v| {
+                    action_button(mut v, "cancel_forward", "Cancel", "", .Neutral, .ClosePortForwardPrompt)
+                    action_button(mut v, "confirm_forward", "Start forwarding", "network", .Neutral, .ConfirmPortForward)
+                })
+            })
+        })
+    })
+}
+
+fn port_forward_row(mut v: ui.View<Msg>, ix: u64, f: PortForward) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(c(0x1d1d20))
+        border_w: 1.0
+        border: .Some(c(0x323236))
+        radius: 9.0
+        pad: ui.Insets.all(12.0)
+    })
+    let state_label = if f.state == 0u8 { "Starting…" } else if f.state == 1u8 { "Active" } else { "Failed" }
+    let state_ink = if f.state == 0u8 { amber() } else if f.state == 1u8 { green() } else { red() }
+    v.row_at("forward_row", ix, ui.Box { w: .Fill, h: .Hug, style: row_st, align: .Center, gap: 12.0 }, |mut v| {
+        let mark_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c(0x1d1d20), blue(), 0.14)), corners: .Circle })
+        v.row("pf_mark", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, style: mark_st, align: .Center, justify: .Center }, |mut v| {
+            lucide_icon(mut v, "ic", "network", 18.0, 14.0, 1u8, ui.IconTint.Color { color: blue() })
+        })
+        v.col("pf_text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.row("pf_title_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                let ts = txt(mut v, 13.5, ui.FACE_SEMIBOLD, text_primary())
+                let title = "${f.kind}/${f.name}"
+                let shown = ellipsize(mut v, title, ui.Font.sized(13.5, ui.FACE_SEMIBOLD), 280.0)
+                v.text("title", shown, ts)
+                let ss = txt(mut v, 11.5, ui.FACE_MEDIUM, state_ink)
+                v.text("state", state_label, ss)
+            })
+            let ds = txt(mut v, 12.3, FACE_OPENMONO, text_secondary())
+            v.text("address", "localhost:${f.local_port} → ${f.remote_port}", ds)
+            let meta = "${f.ns} · ${f.context}"
+            let ms = txt(mut v, 11.5, ui.FACE_REGULAR, text_dim())
+            let meta_shown = ellipsize(mut v, meta, ui.Font.sized(11.5, ui.FACE_REGULAR), 360.0)
+            v.text("meta", meta_shown, ms)
+            if !f.error.is_empty() {
+                let es = txt(mut v, 11.8, ui.FACE_REGULAR, red())
+                let err_shown = ellipsize(mut v, f.error.clone(), ui.Font.sized(11.8, ui.FACE_REGULAR), 360.0)
+                v.text("error", err_shown, es)
+            }
+        })
+        action_button(mut v, "forward_stop", if f.state == 2u8 { "Dismiss" } else { "Stop" }, if f.state == 2u8 { "" } else { "xmark" }, if f.state == 2u8 { .Neutral } else { .Danger }, .StopPortForward { id: f.id })
+    })
+}
+
+fn forwards_layer(mut v: ui.View<Msg>, s: AppState) {
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.52)) })
+    v.stack("forwards_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, .CloseForwards)
+        let scrim_st = v.style(ui.Style { bg: .Some(clear()) })
+        v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
+        v.on_click(.CloseForwards)
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }, |mut v| {
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c(0x252528))
+                border_w: 1.0
+                border: .Some(c(0x3d3d41))
+                radius: 12.0
+                pad: ui.Insets.all(20.0)
+                shadow_blur: 30.0
+                shadow_dy: 10.0
+                shadow_alpha: 0.42
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: 560.0 }, h: .Hug, style: panel_st, gap: 13.0 }, |mut v| {
+                v.row("forwards_head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.row("title_row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }, |mut v| {
+                        let mark_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c(0x252528), blue(), 0.16)), corners: .Circle })
+                        v.row("mark", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: mark_st, align: .Center, justify: .Center }, |mut v| {
+                            lucide_icon(mut v, "icon", "network", 18.0, 14.0, 1u8, ui.IconTint.Color { color: blue() })
+                        })
+                        let ts = txt(mut v, 18.0, ui.FACE_SEMIBOLD, text_primary())
+                        v.text("title", "Port forwards", ts)
+                    })
+                    icon_click(mut v, "forwards_close", "xmark", 30.0, 12.0, text_muted(), c(0x39393d), .CloseForwards, "Close port forwards")
+                })
+                if s.port_forwards.is_empty() {
+                    let empty_st = v.style(ui.Style { bg: .Some(c(0x1d1d20)), border_w: 1.0, border: .Some(c(0x323236)), radius: 10.0, pad: ui.Insets.all(16.0) })
+                    v.col("forwards_empty", ui.Box { w: .Fill, h: .Fixed { pt: 112.0 }, style: empty_st, align: .Center, justify: .Center, gap: 7.0 }, |mut v| {
+                        lucide_icon(mut v, "ic", "network", 24.0, 18.0, 0u8, ui.IconTint.Color { color: text_dim() })
+                        let ts = txt(mut v, 14.0, ui.FACE_MEDIUM, text_secondary())
+                        v.text("title", "No port forwards yet", ts)
+                        let bs = txt(mut v, 12.5, ui.FACE_REGULAR, text_muted())
+                        v.text("body", "Open a Pod or Service and choose Port forward… from its actions menu.", bs)
+                    })
+                } else {
+                    let n_f = s.port_forwards.len().to_f32()
+                    let list_h = std.f32.clamp(n_f * 88.0 + std.num.max(n_f - 1.0, 0.0) * 8.0, 96.0, 360.0)
+                    v.scroll("forwards_scroll", ui.Box { w: .Fill, h: .Fixed { pt: list_h } }, |mut v| {
+                        v.col("forwards_list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                            for i in 0..s.port_forwards.len() {
+                                port_forward_row(mut v, i, s.port_forwards[i])
+                            }
+                        })
+                    })
+                }
+                v.row("forwards_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, |mut v| {
+                    let hs = txt(mut v, 12.0, ui.FACE_REGULAR, text_dim())
+                    v.text("hint", "Forwards listen on 127.0.0.1 while Plexus is running.", hs)
+                    action_button(mut v, "forwards_done", "Done", "", .Neutral, .CloseForwards)
+                })
+            })
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2736,6 +3267,8 @@ fn detail_menu_layer(mut v: ui.View<Msg>, s: AppState) {
     let r = if s.resources.get_view(ix) is .Some(rv) { rv } else { return }
     let live = s.source is .Live
     let allow_restart = if live { can_restart_live(r.kind) } else { can_restart(r.kind) }
+    let allow_scale = live && can_scale_live(r.kind)
+    let allow_forward = live && can_port_forward_live(r.kind)
     let restart_text = if live && r.kind == "Pod" { "Restart" } else { restart_label(r.kind).clone() }
     let show_logs = kind_supports_logs(r.kind.clone())
     let layer_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.16)) })
@@ -2768,6 +3301,12 @@ fn detail_menu_layer(mut v: ui.View<Msg>, s: AppState) {
                 }
                 if allow_restart {
                     context_menu_item(mut v, "dm_restart", "arrow.clockwise", restart_text, false, .RestartAt { ix })
+                }
+                if allow_scale {
+                    context_menu_item(mut v, "dm_scale", "chart.bar", "Scale replicas…", false, .RequestScale { ix })
+                }
+                if allow_forward {
+                    context_menu_item(mut v, "dm_forward", "network", "Port forward…", false, .RequestPortForward { ix })
                 }
                 let line2 = v.style(ui.Style { bg: .Some(c(0x3a3a3e)) })
                 v.col("sep1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line2 }, |mut v| { v.decorative() })
@@ -4257,15 +4796,76 @@ fn settings_sidebar(mut v: ui.View<Msg>, s: AppState, h: f32) {
     })
 }
 
-fn settings_kubeconfig_row(mut v: ui.View<Msg>, ix: u64, path: str, path_w: f32) {
+fn move_kubeconfig_drag(mut s: AppState, ix: u64, phase: u8, dy: f32) -> Option<(u64, u64)> {
+    let n = active_kubeconfig_paths(s).len()
+    if phase == 0u8 {
+        if n > 1u64 && ix < n {
+            s.kube_drag_ix = ix
+            s.kube_drag_to = ix
+        } else {
+            s.kube_drag_ix = std.u64.MAX
+            s.kube_drag_to = std.u64.MAX
+        }
+        return .None
+    }
+    if phase == 3u8 {
+        if s.kube_drag_ix == ix {
+            s.kube_drag_ix = std.u64.MAX
+            s.kube_drag_to = std.u64.MAX
+        }
+        return .None
+    }
+    if s.kube_drag_ix != ix || n <= 1u64 {
+        return .None
+    }
+    if phase == 1u8 {
+        let d = if std.f32.is_finite(dy) { dy } else { 0.0 }
+        let target = if d >= 0.0 {
+            let steps = std.f32.round(d / KUBECONFIG_ROW_PITCH).to_u64()
+            std.num.min(ix + steps, n - 1u64)
+        } else {
+            let steps = std.f32.round((-d) / KUBECONFIG_ROW_PITCH).to_u64()
+            if steps > ix { 0u64 } else { ix - steps }
+        }
+        s.kube_drag_to = target
+        return .None
+    }
+    if phase == 2u8 {
+        let from = s.kube_drag_ix
+        let to = s.kube_drag_to
+        s.kube_drag_ix = std.u64.MAX
+        s.kube_drag_to = std.u64.MAX
+        if from < n && to < n && from != to {
+            return .Some((from, to))
+        }
+    }
+    .None
+}
+
+fn settings_kubeconfig_row(mut v: ui.View<Msg>, ix: u64, path: str, path_w: f32, dragging: bool, drop_target: bool) {
+    let row_bg = if dragging {
+        soft_tint(c(0x26262b))
+    } else if drop_target {
+        c(0x22262e)
+    } else {
+        c(0x1d1d20)
+    }
+    let row_border = if dragging || drop_target { blue().with_alpha(0.58) } else { c(0x323236) }
+    let shadow_blur = if dragging { 14.0 } else { 0.0 }
+    let shadow_dy = if dragging { 4.0 } else { 0.0 }
+    let shadow_alpha = if dragging { 0.26 } else { 0.0 }
     let row_st = v.style(ui.Style {
-        bg: .Some(c(0x1d1d20))
+        bg: .Some(row_bg)
         border_w: 1.0
-        border: .Some(c(0x323236))
+        border: .Some(row_border)
         radius: 8.0
-        pad: ui.Insets { left: 12.0, top: 7.0, right: 8.0, bottom: 7.0 }
+        pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0 }
+        shadow_blur
+        shadow_dy
+        shadow_alpha
     })
     v.row_at("settings_file", ix, ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, style: row_st, align: .Center, gap: 10.0 }) { mut v =>
+        lucide_icon(mut v, "grip", "grip", 16.0, 12.0, 1u8, ui.IconTint.Color { color: if dragging || drop_target { blue() } else { text_dim() } })
         lucide_icon(mut v, "file_icon", "doc.text.fill", 18.0, 14.0, 1u8, ui.IconTint.Color { color: blue() })
         v.col("file_text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             let name = file_tail(path.clone())
@@ -4277,6 +4877,10 @@ fn settings_kubeconfig_row(mut v: ui.View<Msg>, ix: u64, path: str, path_w: f32)
         }
         icon_click(mut v, "settings_remove", "xmark", 28.0, 11.5, text_muted(), c(0x3a3a3e), .SettingsRemoveKubeconfig { ix }, "Remove kubeconfig")
     }
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        let phase = if ev.kind is .Start { 0u8 } else if ev.kind is .Move { 1u8 } else if ev.kind is .End { 2u8 } else { 3u8 }
+        .Some(.KubeconfigDrag { ix, phase, dy: ev.dy })
+    })
 }
 
 fn settings_square_button(mut v: ui.View<Msg>, key: str, symbol: str, move msg: Msg, label: str) {
@@ -4314,7 +4918,7 @@ fn settings_kubeconfigs_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
             let ds = txt(mut v, 13.0, ui.FACE_REGULAR, text_muted())
             let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
             let l1 = ellipsize(mut v, "Files are merged in order with kubectl — the first file that defines a context wins.", f, inner_w)
-            let l2 = ellipsize(mut v, "Changes apply immediately to the active connection.", f, inner_w)
+            let l2 = ellipsize(mut v, "Drag rows to reorder; changes apply immediately to the active connection.", f, inner_w)
             v.text("line1", l1, ds)
             v.text("line2", l2, ds)
         }
@@ -4334,11 +4938,14 @@ fn settings_kubeconfigs_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
                 })
             })
         } else {
-            let path_w = inner_w - 12.0 - 18.0 - 10.0 - 10.0 - 28.0 - 8.0
+            let path_w = inner_w - 12.0 - 16.0 - 8.0 - 18.0 - 10.0 - 10.0 - 28.0 - 8.0
+            let drag_active = s.kube_drag_ix != std.u64.MAX
             v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
                 v.col("settings_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
                     for i in 0..paths.len() {
-                        settings_kubeconfig_row(mut v, i, paths[i].clone(), path_w)
+                        let dragging = s.kube_drag_ix == i
+                        let drop_target = drag_active && s.kube_drag_to == i && s.kube_drag_to != s.kube_drag_ix
+                        settings_kubeconfig_row(mut v, i, paths[i].clone(), path_w, dragging, drop_target)
                     }
                 })
             })
@@ -5304,8 +5911,17 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
         }
+        if s.scale_ix != std.u64.MAX {
+            scale_layer(mut v, s)
+        }
+        if s.pf_ix != std.u64.MAX {
+            port_forward_prompt_layer(mut v, s)
+        }
         if s.terminal is .Some(_) {
             terminal_layer(mut v, s, vp)
+        }
+        if s.forwards_open {
+            forwards_layer(mut v, s)
         }
         if s.settings_open {
             settings_layer(mut v, s)
@@ -5837,6 +6453,7 @@ fn apply_kubeconfig_paths(mut s: AppState, paths: Vec<str>, program: str, mut cm
             s.clusters = clusters_from_contexts(info, prev_ctx.clone(), version, nodes)
             s.cluster_ix = ix
             s.settings_error = ""
+            stop_all_port_forwards(mut s)
             stop_live_watch(mut s)
             start_live_watch(mut s, mut cmds)
             begin_poll_snapshot_job(mut s, mut cmds)
@@ -5847,6 +6464,7 @@ fn apply_kubeconfig_paths(mut s: AppState, paths: Vec<str>, program: str, mut cm
             s.kubeconfig_path = value.clone()
             s.contexts = info.contexts.clone()
             s.selected_context = sel
+            stop_all_port_forwards(mut s)
             stop_live_logs(mut s)
             stop_live_watch(mut s)
             s.poll_job = 0u64
@@ -5968,6 +6586,7 @@ fn settings_remove_kubeconfig(mut s: AppState, ix: u64, program: str, mut cmds: 
         s.selected_context = 0u64
         s.settings_error = ""
         if s.mode is .Workspace && s.source is .Live {
+            stop_all_port_forwards(mut s)
             stop_live_logs(mut s)
             stop_live_watch(mut s)
             s.poll_job = 0u64
@@ -6154,7 +6773,7 @@ fn live_refresh_detail_quiet(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { st
     let program = kubectl_program()
     let kc = s.kubeconfig_path.clone()
     let id = next_live_job_id(mut s)
-    let (primary, secondary) = live_detail_job_args(d.kind.clone(), d.name.clone(), d.ns.clone())
+    let (primary, secondary) = live_detail_job_args(d.kind.clone(), d.name.clone(), d.ns.clone(), d.api_resource.clone())
     match spawn_live_job(program, kc, ctx.name, id, primary, secondary) {
         .Ok(_) => {
             let d2 = d
@@ -6447,6 +7066,7 @@ fn poll_live_watch(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proc
 }
 
 fn start_snapshot_connect(mut s: AppState, mut cmds: ui.Cmds<Msg>, origin: u8, ctx_ix: u64, ctx_name: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    stop_all_port_forwards(mut s)
     stop_live_logs(mut s)
     stop_live_watch(mut s)
     s.poll_job = 0u64
@@ -6570,9 +7190,9 @@ fn pending_action_index(s: AppState, id: u64) -> Option<u64> {
     .None
 }
 
-fn start_live_action(mut s: AppState, mut cmds: ui.Cmds<Msg>, op: u8, r: Resource, suffix: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn start_live_action(mut s: AppState, mut cmds: ui.Cmds<Msg>, op: u8, r: Resource, suffix: u64, replicas: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let ctx = match s.contexts.get_cloned(s.cluster_ix) {
-        .Some(c) => c,
+        .Some(c) => c
         .None => {
             show_notice(mut s, "Cluster context is no longer available.", .Danger, mut cmds)
             return false
@@ -6582,8 +7202,14 @@ fn start_live_action(mut s: AppState, mut cmds: ui.Cmds<Msg>, op: u8, r: Resourc
         show_notice(mut s, "This resource type can't be restarted from Plexus.", .Danger, mut cmds)
         return false
     }
+    if op == 3u8 && !can_scale_live(r.kind) {
+        show_notice(mut s, "This resource type can't be scaled from Plexus.", .Danger, mut cmds)
+        return false
+    }
     let args = if op == 1u8 {
         delete_live_args(r.clone())
+    } else if op == 3u8 {
+        scale_live_args(r.clone(), replicas)
     } else {
         restart_live_args(r.clone(), suffix)
     }
@@ -6594,12 +7220,12 @@ fn start_live_action(mut s: AppState, mut cmds: ui.Cmds<Msg>, op: u8, r: Resourc
         .Ok(_) => {
             s.poll_job = 0u64
             s.poll_started_ns = 0u64
-            s.pending_actions.push(PendingAction { id, op, name: r.name.clone(), kind: r.kind.clone(), ns: r.ns.clone() })
+            s.pending_actions.push(PendingAction { id, op, name: r.name.clone(), kind: r.kind.clone(), ns: r.ns.clone(), replicas })
             cmds.after(std.time.millis(55), .PollLiveJob { id })
             true
         }
         .Err(err) => {
-            let verb = if op == 1u8 { "delete" } else { "restart" }
+            let verb = if op == 1u8 { "delete" } else if op == 3u8 { "scale" } else { "restart" }
             show_notice(mut s, "Couldn't start ${verb} for ${r.name}. ${err}", .Danger, mut cmds)
             false
         }
@@ -6613,6 +7239,8 @@ fn finish_pending_action(mut s: AppState, ix: u64, res: LiveJobResult, program: 
     if res.code1 == 0u64 {
         if action.op == 1u8 {
             show_notice(mut s, "Deleted ${action.name}.", .Danger, mut cmds)
+        } else if action.op == 3u8 {
+            show_notice(mut s, "Scaled ${action.name} to ${action.replicas} replicas.", .Ok, mut cmds)
         } else {
             show_notice(mut s, "Restarted ${action.name}.", .Ok, mut cmds)
         }
@@ -6620,6 +7248,8 @@ fn finish_pending_action(mut s: AppState, ix: u64, res: LiveJobResult, program: 
         let err = live_job_error(program, res.code1, res.err, res.out)
         if action.op == 1u8 {
             show_notice(mut s, "Couldn't delete ${action.name}. ${err}", .Danger, mut cmds)
+        } else if action.op == 3u8 {
+            show_notice(mut s, "Couldn't scale ${action.name}. ${err}", .Danger, mut cmds)
         } else {
             show_notice(mut s, "Couldn't restart ${action.name}. ${err}", .Danger, mut cmds)
         }
@@ -6645,8 +7275,39 @@ fn live_restart(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process
     s.selected = .None
     s.confirm_delete = false
     s.detail_menu = false
-    if start_live_action(mut s, mut cmds, 2u8, r.clone(), suffix) {
+    if start_live_action(mut s, mut cmds, 2u8, r.clone(), suffix, 0u64) {
         show_notice(mut s, "Restart requested for ${r.name}.", .Ok, mut cmds)
+    }
+}
+
+fn live_scale_request(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let ix = s.scale_ix
+    if ix >= s.resources.len() || s.cluster_ix >= s.contexts.len() {
+        s.scale_ix = std.u64.MAX
+        return
+    }
+    let text = s.scale_value.trim().clone()
+    let replicas = std.text.parse_u64(text) catch {
+        std.Malformed { .. } => {
+            s.scale_error = "Enter a whole number of replicas."
+            return
+        }
+        std.Overflow { .. } => {
+            s.scale_error = "Enter a smaller replica count."
+            return
+        }
+    }
+    let r = s.resources[ix].clone()
+    if !can_scale_live(r.kind.clone()) {
+        s.scale_error = "This resource type can't be scaled."
+        return
+    }
+    s.scale_error = ""
+    s.detail_menu = false
+    if start_live_action(mut s, mut cmds, 3u8, r.clone(), 0u64, replicas) {
+        s.scale_ix = std.u64.MAX
+        s.scale_value = ""
+        show_notice(mut s, "Scaling ${r.name} to ${replicas} replicas…", .Info, mut cmds)
     }
 }
 
@@ -6672,7 +7333,7 @@ fn live_delete(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process,
     s.confirm_delete = false
     s.pod_menu = .None
     s.detail_menu = false
-    if start_live_action(mut s, mut cmds, 1u8, r.clone(), 0u64) {
+    if start_live_action(mut s, mut cmds, 1u8, r.clone(), 0u64, 0u64) {
         // Accept the delete immediately in the UI; the background job confirms it and refreshes.
         let _ = accept_delete_locally(mut s, selected)
         show_notice(mut s, "Deleting ${r.name}…", .Info, mut cmds)
@@ -6686,8 +7347,9 @@ fn next_live_job_id(mut s: AppState) -> u64 needs { std.sys.Clock } {
     base + s.job_seq
 }
 
-fn live_detail_job_args(kind: str, name: str, ns: str) -> (Vec<str>, Vec<str>) {
-    let primary: Vec<str> = ["get", "${resource_arg(kind)}/${name}", "-n", ns.clone(), "-o", "json"]
+fn live_detail_job_args(kind: str, name: str, ns: str, api_resource: str) -> (Vec<str>, Vec<str>) {
+    let target = if api_resource.is_empty() { "${resource_arg(kind)}/${name}" } else { "${api_resource}/${name}" }
+    let primary: Vec<str> = ["get", target, "-n", ns.clone(), "-o", "json"]
     let secondary: Vec<str> = []
     if kind == "Pod" {
         secondary.push("get")
@@ -7165,7 +7827,7 @@ fn live_top_detail_load(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys
     let program = kubectl_program()
     let kc = s.kubeconfig_path.clone()
     let id = next_live_job_id(mut s)
-    let (primary, secondary) = live_detail_job_args(d.kind.clone(), d.name.clone(), d.ns.clone())
+    let (primary, secondary) = live_detail_job_args(d.kind.clone(), d.name.clone(), d.ns.clone(), d.api_resource.clone())
     match spawn_live_job(program.clone(), kc, ctx.name, id, primary, secondary) {
         .Ok(_) => {
             let d2 = d
@@ -7227,7 +7889,8 @@ fn live_top_detail_tab(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
     let args: Vec<str> = if tab is .Events {
         ["get", "events", "-n", d.ns.clone(), "-o", "json"]
     } else {
-        ["get", "${resource_arg(d.kind)}/${d.name}", "-n", d.ns.clone(), "-o", "yaml"]
+        let target = if d.api_resource.is_empty() { "${resource_arg(d.kind)}/${d.name}" } else { "${d.api_resource}/${d.name}" }
+        ["get", target, "-n", d.ns.clone(), "-o", "yaml"]
     }
     let id = next_live_job_id(mut s)
     match spawn_live_job(program.clone(), kc, ctx.name, id, args, []) {
@@ -7944,7 +8607,7 @@ fn open_yaml_edit(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, 
         }
     }
     let program = kubectl_program()
-    let args = edit_yaml_spawn_args(ctx.name, d.kind, d.name, d.ns)
+    let args = edit_yaml_spawn_args(ctx.name, d.kind, d.name, d.ns, d.api_resource)
     let title = "Edit · ${d.kind}/${d.name}"
     terminal_open(mut s, 2u8, title, d.kind, d.name, d.ns, ctx.name, program, args, mut cmds)
 }
@@ -8021,6 +8684,16 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
             let program = kubectl_program()
             settings_remove_kubeconfig(mut s, ix, program, mut cmds)
         }
+        .KubeconfigDrag { ix, phase, dy } => {
+            if move_kubeconfig_drag(mut s, ix, phase, dy) is .Some(mv) {
+                let next = move_kubeconfig_path(active_kubeconfig_paths(s), mv.0, mv.1)
+                let program = kubectl_program()
+                match apply_kubeconfig_paths(mut s, next, program, mut cmds) {
+                    .Ok(_) => { s.settings_error = "" }
+                    .Err(err) => { s.settings_error = err }
+                }
+            }
+        }
         .OnboardingConnect => {
             connect_from_onboarding(mut s, mut cmds)
         }
@@ -8057,6 +8730,18 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
             } else {
                 on(mut s, .ConfirmDelete, mut cmds)
             }
+        }
+        .ConfirmScale => {
+            live_scale_request(mut s, mut cmds)
+        }
+        .ConfirmPortForward => {
+            confirm_port_forward(mut s, mut cmds)
+        }
+        .StopPortForward { id } => {
+            stop_port_forward_from_ui(mut s, id, mut cmds)
+        }
+        .PollPortForward { id } => {
+            poll_port_forward(mut s, id, mut cmds)
         }
         .OpenDetailTab { ix, tab } => {
             on(mut s, .OpenDetailTab { ix, tab }, mut cmds)
@@ -8295,6 +8980,7 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
             let _ = save_zoom_milli(s.ui_scale_milli)
         }
         .OnboardingUseDemo => {
+            stop_all_port_forwards(mut s)
             stop_live_watch(mut s)
             stop_live_logs(mut s)
             on(mut s, .OnboardingUseDemo, mut cmds)
@@ -8306,12 +8992,13 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
 // ---------------------------------------------------------------------------
 // Resource and pod detail navigation
 
-fn base_detail(kind: str, name: str, ns: str, tab: DetailTab) -> DetailView {
+fn base_detail(kind: str, name: str, ns: str, api_resource: str, tab: DetailTab) -> DetailView {
     let resolved_tab = if tab is .Logs && !kind_supports_logs(kind.clone()) { DetailTab.Overview } else { tab }
     DetailView {
         kind: kind.clone()
         name: name.clone()
         ns: ns.clone()
+        api_resource: api_resource.clone()
         tab: resolved_tab
         age: ""
         images: []
@@ -8660,7 +9347,7 @@ fn open_detail_at(mut s: AppState, ix: u64, tab: DetailTab) {
         if r.deleted {
             return
         }
-        let d = base_detail(r.kind.clone(), r.name.clone(), r.ns.clone(), tab)
+        let d = base_detail(r.kind.clone(), r.name.clone(), r.ns.clone(), r.api_resource.clone(), tab)
         let d = if s.source is .Demo {
             let filled = demo_populate_detail(move d, s.resources, ix)
             filled
@@ -8803,6 +9490,66 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 prune_invalid_details(mut s)
             }
         }
+        .RequestScale { ix } => {
+            if ix < s.resources.len() && can_scale_live(s.resources[ix].kind.clone()) {
+                let r = s.resources[ix].clone()
+                s.scale_ix = ix
+                s.scale_value = "${resource_replicas_hint(r)}"
+                s.scale_error = ""
+                s.detail_menu = false
+                s.pod_menu = .None
+                cmds.focus(ui.key("root").child("scale_layer").child("center").child("panel").child("scale_field").child("field"))
+            }
+        }
+        .CloseScale => {
+            s.scale_ix = std.u64.MAX
+            s.scale_value = ""
+            s.scale_error = ""
+        }
+        .ScaleValueChanged { text } => {
+            s.scale_value = move text
+            s.scale_error = ""
+        }
+        .ConfirmScale => {}
+        .RequestPortForward { ix } => {
+            if ix < s.resources.len() && can_port_forward_live(s.resources[ix].kind.clone()) {
+                s.pf_ix = ix
+                s.pf_local = "${next_forward_local_port(s)}"
+                s.pf_remote = "80"
+                s.pf_error = ""
+                s.detail_menu = false
+                s.pod_menu = .None
+            }
+        }
+        .ClosePortForwardPrompt => {
+            s.pf_ix = std.u64.MAX
+            s.pf_error = ""
+        }
+        .PortForwardLocal { text } => {
+            s.pf_local = move text
+            s.pf_error = ""
+        }
+        .PortForwardRemote { text } => {
+            s.pf_remote = move text
+            s.pf_error = ""
+        }
+        .ConfirmPortForward => {}
+        .OpenForwards => {
+            s.forwards_open = true
+            s.settings_open = false
+            s.cluster_menu = false
+            s.pod_menu = .None
+            s.detail_menu = false
+        }
+        .CloseForwards => {
+            s.forwards_open = false
+        }
+        .StopPortForward { id } => {
+            let _ = id
+        }
+        .PollPortForward { id } => {
+            let _ = id
+        }
         .HistoryBack => {
             if s.nav_ix > 0u64 {
                 s.nav_ix -= 1u64
@@ -8943,6 +9690,8 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.settings_open = true
             s.settings_error = ""
             s.settings_section = 0u64
+            s.kube_drag_ix = std.u64.MAX
+            s.kube_drag_to = std.u64.MAX
             s.cluster_menu = false
             s.pod_menu = .None
             s.detail_menu = false
@@ -8950,12 +9699,23 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CloseSettings => {
             s.settings_open = false
             s.settings_error = ""
+            s.kube_drag_ix = std.u64.MAX
+            s.kube_drag_to = std.u64.MAX
         }
         .SettingsAddKubeconfig => {}
         .SettingsRemoveKubeconfig { ix } => {}
         .SettingsSection { ix } => {
             if ix < 4u64 {
                 s.settings_section = ix
+                s.kube_drag_ix = std.u64.MAX
+                s.kube_drag_to = std.u64.MAX
+            }
+        }
+        .KubeconfigDrag { ix, phase, dy } => {
+            if move_kubeconfig_drag(mut s, ix, phase, dy) is .Some(mv) {
+                let moved = move_kubeconfig_path(active_kubeconfig_paths(s), mv.0, mv.1)
+                s.kubeconfig_paths = moved.clone()
+                s.kubeconfig_path = kubeconfig_env_value(moved)
             }
         }
         .OpenDetailTab { ix, tab } => {
@@ -9431,6 +10191,7 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
                 if s.log_stream_job != 0u64 { stop_log_stream(s.log_stream_job, s.log_stream_pid) }
                 if s.watch_job != 0u64 { stop_watch_stream(s.watch_job, s.watch_pid) }
                 stop_metrics_sampling(mut s)
+                stop_all_port_forwards(mut s)
                 terminal_cleanup(mut s)
                 clean = true
                 return 2u8
@@ -9456,6 +10217,7 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
                         if s.log_stream_job != 0u64 { stop_log_stream(s.log_stream_job, s.log_stream_pid) }
                         if s.watch_job != 0u64 { stop_watch_stream(s.watch_job, s.watch_pid) }
                         stop_metrics_sampling(mut s)
+                        stop_all_port_forwards(mut s)
                         terminal_cleanup(mut s)
                         clean = true
                         return 0u8
@@ -9542,6 +10304,7 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
         stop_watch_stream(s.watch_job, s.watch_pid)
     }
     stop_metrics_sampling(mut s)
+    stop_all_port_forwards(mut s)
     terminal_cleanup(mut s)
     0u8
 }
