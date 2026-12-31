@@ -1,6 +1,6 @@
 Package {
     name: "plexus"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "plexus.main"
     deps: [
         Dep {
@@ -10,13 +10,13 @@ Package {
             allow_callbacks: ["blood_ui_live_relayout_cb"]
         }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
-        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "ui.doc", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "vt", source: .Blood }
+        Dep { name: "ui.desktop", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e6c42ddbd5820fa8d3daaee6bb52e6c50f60bdd3", path: "pkg/ui/desktop" }, allow_ffi: true }
     ]
     ffi: Ffi {}
     grants: [
