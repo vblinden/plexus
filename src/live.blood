@@ -54,7 +54,9 @@ pub struct LiveSnapshot {
 
 @derive(std.Json)
 pub struct PersistedSettings {
+    /// Legacy single-path field kept for backward compatibility with older settings.json files.
     pub kubeconfig: str = ""
+    pub kubeconfigs: Vec<str> = []
     pub context: str = ""
     pub zoom_milli: u64 = 1000u64
     pub window_w: f32 = 1480.0
@@ -132,12 +134,87 @@ pub fn kubectl_program() -> str needs { std.sys.Env } {
     "kubectl"
 }
 
-/// Runs `kubectl --kubeconfig <kubeconfig> [--context <ctx>] <args>` and
-/// returns stdout on a zero exit status, or a short user-facing error.
-pub fn run_kubectl(program: str, kubeconfig: str, ctx: str, args: Vec<str>, timeout_ns: u64) -> Result<str, str> needs { std.sys.Process } {
+/// Trims, drops empty entries, and dedupes kubeconfig paths while preserving order.
+/// Kubectl merges files left-to-right, so the earliest file that defines a name wins.
+pub fn normalize_kubeconfig_paths(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < paths.len() {
+        let p = paths[i].trim()
+        if !p.is_empty() && !out.contains(p) {
+            out.push(p.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Splits a `$KUBECONFIG` style list on the platform separator (`:` on macOS/Linux).
+pub fn split_kubeconfig_env(value: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    if value.trim().is_empty() {
+        return parts
+    }
+    for part in value.split(":") {
+        parts.push(part.clone())
+    }
+    normalize_kubeconfig_paths(parts)
+}
+
+/// Joins normalized kubeconfig paths into a `$KUBECONFIG` value.
+pub fn kubeconfig_env_value(paths: Vec<str>) -> str {
+    let clean = normalize_kubeconfig_paths(paths)
+    let out = ""
+    let i = 0u64
+    while i < clean.len() {
+        if i > 0u64 { out.push(":") }
+        out.push(clean[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Returns a copy of `paths` with the entry at `ix` removed.
+pub fn remove_kubeconfig_path(paths: Vec<str>, ix: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < paths.len() {
+        if i != ix {
+            out.push(paths[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Builds the full child environment with `KUBECONFIG` overridden, preserving the rest.
+/// Returns `.None` when there is no kubeconfig list to export.
+fn kubeconfig_child_env(kubeconfig: str) -> Option<Vec<str>> needs { std.sys.Env } {
+    let list = kubeconfig.trim()
+    if list.is_empty() {
+        return .None
+    }
+    let pairs = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(pairs.len() + 1u64)
+    let i = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 != "KUBECONFIG" {
+            out.push("${pairs[i].0}=${pairs[i].1}")
+        }
+        i += 1u64
+    }
+    out.push("KUBECONFIG=${list}")
+    .Some(move out)
+}
+
+/// Runs `kubectl` with `$KUBECONFIG` set to the configured file list (or list of files)
+/// and optional `--context <ctx>`. Returns stdout on a zero exit status, or a short error.
+pub fn run_kubectl(program: str, kubeconfig: str, ctx: str, args: Vec<str>, timeout_ns: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
     let cmd = std.sys.command(program)
-    std.sys.arg(mut cmd, "--kubeconfig")
-    std.sys.arg(mut cmd, kubeconfig)
+    match kubeconfig_child_env(kubeconfig) {
+        .Some(env) => { cmd.env = .Some(move env) }
+        .None => {}
+    }
     if !ctx.is_empty() {
         std.sys.arg(mut cmd, "--context")
         std.sys.arg(mut cmd, ctx)
@@ -225,8 +302,11 @@ pub fn remove_live_job(id: u64) needs { std.sys.Fs, std.sys.Env } {
 }
 
 fn shell_kubectl_command_timeout(program: str, kubeconfig: str, ctx: str, args: Vec<str>, timeout: str) -> str {
-    let out = shell_quote(program)
-    out.push(" --kubeconfig ${shell_quote(kubeconfig)}")
+    let out = ""
+    if !kubeconfig.trim().is_empty() {
+        out.push("KUBECONFIG=${shell_quote(kubeconfig)} ")
+    }
+    out.push(shell_quote(program))
     if !ctx.is_empty() {
         out.push(" --context ${shell_quote(ctx)}")
     }
@@ -391,8 +471,11 @@ pub fn remove_log_stream_files(id: u64) needs { std.sys.Fs, std.sys.Env } {
 }
 
 fn shell_kubectl_command_stream(program: str, kubeconfig: str, ctx: str, args: Vec<str>) -> str {
-    let out = shell_quote(program)
-    out.push(" --kubeconfig ${shell_quote(kubeconfig)}")
+    let out = ""
+    if !kubeconfig.trim().is_empty() {
+        out.push("KUBECONFIG=${shell_quote(kubeconfig)} ")
+    }
+    out.push(shell_quote(program))
     if !ctx.is_empty() {
         out.push(" --context ${shell_quote(ctx)}")
     }
@@ -464,6 +547,172 @@ pub fn stop_log_stream(id: u64, pid: u32) needs { std.sys.Process, std.sys.Fs, s
         }
     }
     remove_log_stream_files(id)
+}
+
+pub struct WatchStreamPaths {
+    pub events: str
+    pub err: str
+    pub status: str
+    pub proxy: str
+}
+
+pub fn watch_stream_paths(id: u64) -> WatchStreamPaths needs { std.sys.Env } {
+    let base = "${live_jobs_dir()}/${id}.watch"
+    WatchStreamPaths {
+        events: "${base}.events"
+        err: "${base}.err"
+        status: "${base}.status"
+        proxy: "${base}.proxy"
+    }
+}
+
+pub fn remove_watch_stream_files(id: u64) needs { std.sys.Fs, std.sys.Env } {
+    let p = watch_stream_paths(id)
+    let tmp = "${p.status}.tmp"
+    let files: [str; 5] = [p.events, p.err, p.status, p.proxy, tmp]
+    let i = 0u64
+    while i < files.len() {
+        let _ = try { std.sys.Fs.remove(files[i])?; true } catch { std.sys.IoError { .. } => false }
+        i += 1u64
+    }
+}
+
+pub fn watch_stream_size(id: u64) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let p = watch_stream_paths(id)
+    let st = std.sys.Fs.stat(p.events) catch { std.sys.IoError { .. } => return 0u64 }
+    st.len
+}
+
+/// Builds the long-lived inventory watcher. It runs a local kubectl proxy, watches every
+/// inventory API collection over HTTP streaming (curl --parallel), and watches Secrets through
+/// a metadata-only kubectl jsonpath stream so secret values are never written to disk.
+pub fn watch_stream_script(program: str, kubeconfig: str, ctx: str, id: u64) -> str needs { std.sys.Env } {
+    let p = watch_stream_paths(id)
+    let base_cmd = shell_kubectl_command_stream(program, kubeconfig, ctx, [])
+    let proxy_cmd = "${base_cmd} proxy --address=127.0.0.1 --port=0"
+    let jsonpath = "jsonpath={.type} {.object.metadata.namespace} {.object.metadata.name} {.object.type} {.object.metadata.creationTimestamp}{\"\\n\"}"
+    let secret_args: Vec<str> = ["get", "secrets", "--all-namespaces", "--watch", "--output-watch-events", "-o", jsonpath]
+    let secrets_cmd = shell_kubectl_command_stream(program, kubeconfig, ctx, secret_args)
+    let paths: Vec<str> = [
+        "/api/v1/pods"
+        "/api/v1/services"
+        "/api/v1/configmaps"
+        "/api/v1/serviceaccounts"
+        "/api/v1/persistentvolumeclaims"
+        "/api/v1/limitranges"
+        "/api/v1/resourcequotas"
+        "/api/v1/namespaces"
+        "/api/v1/nodes"
+        "/apis/apps/v1/deployments"
+        "/apis/apps/v1/statefulsets"
+        "/apis/apps/v1/daemonsets"
+        "/apis/apps/v1/replicasets"
+        "/apis/batch/v1/cronjobs"
+        "/apis/batch/v1/jobs"
+        "/apis/networking.k8s.io/v1/ingresses"
+        "/apis/networking.k8s.io/v1/networkpolicies"
+        "/apis/autoscaling/v2/horizontalpodautoscalers"
+        "/apis/policy/v1/poddisruptionbudgets"
+        "/apis/rbac.authorization.k8s.io/v1/roles"
+        "/apis/rbac.authorization.k8s.io/v1/rolebindings"
+    ]
+    let ev = shell_quote(p.events)
+    let er = shell_quote(p.err)
+    let px = shell_quote(p.proxy)
+    let script = ""
+    script.push("#!/bin/sh\n")
+    script.push("set +e\n")
+    script.push("while true; do\n")
+    script.push("  : > ${px}\n")
+    script.push("  ${proxy_cmd} > ${px} 2>> ${er} &\n")
+    script.push("  ppid=$$!\n")
+    script.push("  port=\"\"\n")
+    script.push("  i=0\n")
+    script.push("  while [ $$i -lt 50 ]; do\n")
+    script.push("    port=$$(/usr/bin/sed -n 's/.*://p' ${px} | /usr/bin/head -n 1)\n")
+    script.push("    if [ -n \"$$port\" ]; then break; fi\n")
+    script.push("    if ! kill -0 $$ppid 2>/dev/null; then break; fi\n")
+    script.push("    sleep 0.1\n")
+    script.push("    i=$$((i + 1))\n")
+    script.push("  done\n")
+    script.push("  if [ -z \"$$port\" ]; then\n")
+    script.push("    kill $$ppid 2>/dev/null\n")
+    script.push("    wait $$ppid 2>/dev/null\n")
+    script.push("    sleep 0.5\n")
+    script.push("    continue\n")
+    script.push("  fi\n")
+    script.push("  base=\"http://127.0.0.1:$$port\"\n")
+    script.push("  ready=0\n")
+    script.push("  i=0\n")
+    script.push("  while [ $$i -lt 50 ]; do\n")
+    script.push("    if /usr/bin/curl -sf -m 1 \"$$base/version\" >/dev/null 2>&1; then\n")
+    script.push("      ready=1\n")
+    script.push("      break\n")
+    script.push("    fi\n")
+    script.push("    if ! kill -0 $$ppid 2>/dev/null; then break; fi\n")
+    script.push("    sleep 0.1\n")
+    script.push("    i=$$((i + 1))\n")
+    script.push("  done\n")
+    script.push("  if [ \"$$ready\" != \"1\" ]; then\n")
+    script.push("    kill $$ppid 2>/dev/null\n")
+    script.push("    wait $$ppid 2>/dev/null\n")
+    script.push("    sleep 0.5\n")
+    script.push("    continue\n")
+    script.push("  fi\n")
+    script.push("  pids=\"\"\n")
+    for i in 0..paths.len() {
+        let path = paths[i]
+        script.push("  (\n")
+        script.push("    while true; do\n")
+        script.push("      /usr/bin/curl -sN -f \"$$base${path}?watch=true&allowWatchBookmarks=true\" >> ${ev} 2>> ${er}\n")
+        script.push("      code=$$?\n")
+        script.push("      if [ \"$$code\" != \"22\" ]; then printf 'watch-resync\\n' >> ${ev}; fi\n")
+        script.push("      if [ \"$$code\" = \"22\" ]; then sleep 10; else sleep 1; fi\n")
+        script.push("    done\n")
+        script.push("  ) &\n")
+        script.push("  pids=\"$$pids $$!\"\n")
+    }
+    script.push("  (\n")
+    script.push("    while true; do\n")
+    script.push("      ${secrets_cmd} >> ${ev} 2>> ${er}\n")
+    script.push("      sleep 1\n")
+    script.push("    done\n")
+    script.push("  ) &\n")
+    script.push("  pids=\"$$pids $$!\"\n")
+    script.push("  wait $$ppid 2>/dev/null\n")
+    script.push("  for p in $$pids; do\n")
+    script.push("    /usr/bin/pkill -TERM -P $$p 2>/dev/null\n")
+    script.push("    kill $$p 2>/dev/null\n")
+    script.push("  done\n")
+    script.push("  for p in $$pids; do\n")
+    script.push("    wait $$p 2>/dev/null\n")
+    script.push("  done\n")
+    script.push("  sleep 1\n")
+    script.push("done\n")
+    script
+}
+
+pub fn spawn_watch_stream(program: str, kubeconfig: str, ctx: str, id: u64) -> Result<u32, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.make_dir_all(live_jobs_dir()) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't create the kubectl jobs folder.")
+    }
+    remove_watch_stream_files(id)
+    spawn_detached_group_shell(watch_stream_script(program, kubeconfig, ctx, id))
+}
+
+pub fn stop_watch_stream(id: u64, pid: u32) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let p = watch_stream_paths(id)
+    let finished = std.sys.Fs.exists(p.status) catch { std.sys.IoError { .. } => false }
+    if !finished && pid > 0u32 {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "kill -TERM -${pid} 2>/dev/null || true; /usr/bin/pkill -TERM -P ${pid} 2>/dev/null || true; kill -TERM ${pid} 2>/dev/null || true")
+        std.sys.timeout(mut cmd, 1_000_000_000u64)
+        let _ = try { std.sys.Process.run_status(cmd)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    remove_watch_stream_files(id)
 }
 
 pub fn read_log_stream_exit(id: u64) -> Option<LogStreamExit> needs { std.sys.Fs, std.sys.Env } {
@@ -747,13 +996,12 @@ pub fn parse_log_lines(text: str) -> Vec<str> {
     lines
 }
 
-pub fn logs_job_args(
+fn logs_target_args(
     kind: str,
     name: str,
     ns: str,
     selector: Vec<(str, str)>,
     pod: str,
-    tail: u64,
 ) -> Vec<str> {
     let args: Vec<str> = []
     if !pod.is_empty() {
@@ -779,12 +1027,26 @@ pub fn logs_job_args(
         args.push("-n")
         args.push(ns.clone())
     }
+    args
+}
+
+pub fn logs_job_args(
+    kind: str,
+    name: str,
+    ns: str,
+    selector: Vec<(str, str)>,
+    pod: str,
+    tail: u64,
+) -> Vec<str> {
+    let args = logs_target_args(kind, name, ns, selector, pod)
     args.push("--all-containers=true")
     args.push("--prefix=true")
     args.push("--tail=${tail}".clone())
     args
 }
 
+/// Initial persistent log stream: Kubernetes timestamps are requested so reconnects can resume
+/// server-side with `--since-time`; the UI strips the timestamp token before display.
 pub fn logs_stream_args(
     kind: str,
     name: str,
@@ -794,8 +1056,97 @@ pub fn logs_stream_args(
     tail: u64,
 ) -> Vec<str> {
     let args = logs_job_args(kind, name, ns, selector, pod, tail)
+    args.push("--timestamps=true")
     args.push("--follow=true")
     args
+}
+
+/// Reconnect stream resuming after the last received log timestamp instead of replaying a
+/// fixed tail. Overlap with the final line(s) at the timestamp boundary is still deduped.
+pub fn logs_resume_stream_args(
+    kind: str,
+    name: str,
+    ns: str,
+    selector: Vec<(str, str)>,
+    pod: str,
+    since_time: str,
+) -> Vec<str> {
+    let args = logs_target_args(kind, name, ns, selector, pod)
+    args.push("--all-containers=true")
+    args.push("--prefix=true")
+    args.push("--timestamps=true")
+    args.push("--since-time=${since_time}")
+    args.push("--follow=true")
+    args
+}
+
+/// Finds the RFC3339 timestamp token in a `kubectl logs --prefix --timestamps` line.
+/// Returns `(start, end)` byte offsets, or `(0, 0)` when no valid timestamp is present.
+fn log_timestamp_span(line: str) -> (u64, u64) {
+    if line.is_empty() {
+        return (0u64, 0u64)
+    }
+    let start = 0u64
+    if line.byte(0u64) == 91u8 {
+        let i = 2u64
+        while i + 1u64 < line.len() {
+            if line.byte(i) == 93u8 && line.byte(i + 1u64) == 32u8 {
+                start = i + 2u64
+                break
+            }
+            i += 1u64
+        }
+        if start == 0u64 {
+            return (0u64, 0u64)
+        }
+    }
+    let end = start
+    while end < line.len() && line.byte(end) != 32u8 {
+        end += 1u64
+    }
+    if end <= start {
+        return (0u64, 0u64)
+    }
+    let token = line[start..end]
+    if token.len() < 20u64 || !token.contains("-") || !token.contains("T") {
+        return (0u64, 0u64)
+    }
+    let first = token.byte(0u64)
+    if first < 48u8 || first > 57u8 {
+        return (0u64, 0u64)
+    }
+    (start, end)
+}
+
+pub fn log_line_timestamp(line: str) -> str {
+    let (start, end) = log_timestamp_span(line)
+    if end <= start {
+        return ""
+    }
+    line[start..end].clone()
+}
+
+pub fn strip_log_timestamp(line: str) -> str {
+    let (start, end) = log_timestamp_span(line)
+    if end <= start {
+        return line.clone()
+    }
+    let cut_end = if end < line.len() && line.byte(end) == 32u8 { end + 1u64 } else { end }
+    "${line[0u64..start]}${line[cut_end..]}"
+}
+
+/// Keeps the newest timestamp seen across streamed lines so a multi-container or
+/// multi-pod reconnect can never move its `--since-time` cursor backwards.
+pub fn latest_log_timestamp(current: str, candidate: str) -> str {
+    if candidate.is_empty() {
+        return current.clone()
+    }
+    if current.is_empty() {
+        return candidate.clone()
+    }
+    let cand_ns = std.time.parse_rfc3339(candidate) catch { std.Malformed { .. } => return current.clone() }
+    let cur_ns = std.time.parse_rfc3339(current) catch { std.Malformed { .. } => return candidate.clone() }
+    if cand_ns.ns > cur_ns.ns { candidate.clone() } else { current.clone() }
 }
 
 // ---------------------------------------------------------------------------
@@ -887,7 +1238,7 @@ pub fn parse_kubeconfig_json(text: str) -> Result<KubeconfigInfo, str> {
     .Ok(KubeconfigInfo { contexts, current })
 }
 
-pub fn load_kubeconfig(program: str, path: str) -> Result<KubeconfigInfo, str> needs { std.sys.Fs, std.sys.Process } {
+fn validate_kubeconfig_file(path: str) -> Result<(), str> needs { std.sys.Fs } {
     if path.trim().is_empty() {
         return .Err("Choose a kubeconfig file to continue.")
     }
@@ -901,9 +1252,29 @@ pub fn load_kubeconfig(program: str, path: str) -> Result<KubeconfigInfo, str> n
     if text.trim().is_empty() {
         return .Err("The kubeconfig at ${path} is empty.")
     }
+    .Ok(())
+}
+
+/// Loads and merges one or more kubeconfig files with `kubectl config view` and the
+/// `$KUBECONFIG` list. Missing, unreadable, or empty files fail before kubectl runs.
+pub fn load_kubeconfigs(program: str, paths: Vec<str>) -> Result<KubeconfigInfo, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let clean = normalize_kubeconfig_paths(paths)
+    if clean.is_empty() {
+        return .Err("Choose a kubeconfig file to continue.")
+    }
+    for i in 0..clean.len() {
+        validate_kubeconfig_file(clean[i])?
+    }
     let args: Vec<str> = ["config", "view", "-o", "json"]
-    let raw = run_kubectl(program, path, "", args, 15_000_000_000u64)?
+    let raw = run_kubectl(program, kubeconfig_env_value(clean), "", args, 15_000_000_000u64)?
     parse_kubeconfig_json(raw)
+}
+
+/// Loads a single kubeconfig file (kept for callers that have one path).
+pub fn load_kubeconfig(program: str, path: str) -> Result<KubeconfigInfo, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let paths: Vec<str> = []
+    paths.push(path.clone())
+    load_kubeconfigs(program, paths)
 }
 
 // ---------------------------------------------------------------------------
@@ -1846,7 +2217,7 @@ fn secrets_metadata_args() -> Vec<str> {
     ]
 }
 
-pub fn fetch_live_snapshot(program: str, kubeconfig: str, ctx: KubeContext, now_ns: i64) -> Result<LiveSnapshot, str> needs { std.sys.Process } {
+pub fn fetch_live_snapshot(program: str, kubeconfig: str, ctx: KubeContext, now_ns: i64) -> Result<LiveSnapshot, str> needs { std.sys.Process, std.sys.Env } {
     let nodes_text = ""
     let namespaces: Vec<str> = []
     let meta_args: Vec<str> = ["get", "nodes,namespaces", "-o", "json"]
@@ -2812,7 +3183,7 @@ pub fn parse_related_resources(related_text: str, workload_text: str, ns: str, s
     (move services, move ingresses, move config_maps, move pvcs)
 }
 
-pub fn fetch_live_detail(program: str, kubeconfig: str, ctx: KubeContext, kind: str, name: str, ns: str, now_ns: i64) -> Result<LiveDetail, str> needs { std.sys.Process } {
+pub fn fetch_live_detail(program: str, kubeconfig: str, ctx: KubeContext, kind: str, name: str, ns: str, now_ns: i64) -> Result<LiveDetail, str> needs { std.sys.Process, std.sys.Env } {
     let args: Vec<str> = ["get", "${resource_arg(kind)}/${name}", "-n", ns.clone(), "-o", "json"]
     let text = run_kubectl(program, kubeconfig, ctx.name, args, 15_000_000_000u64)?
     let d = parse_live_detail(kind, name, ns.clone(), text.clone(), now_ns)?
@@ -2858,7 +3229,7 @@ pub fn fetch_logs_live(
     selector: Vec<(str, str)>,
     pod: str,
     tail: u64,
-) -> Result<Vec<str>, str> needs { std.sys.Process } {
+) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Env } {
     let args = logs_job_args(kind.clone(), name.clone(), ns.clone(), selector, pod, tail)
     let text = run_kubectl(program, kubeconfig, ctx.name, args, 20_000_000_000u64)?
     .Ok(parse_log_lines(text))
@@ -2914,13 +3285,13 @@ pub fn parse_events(text: str, kind: str, name: str, now_ns: i64) -> Vec<EventIn
     out
 }
 
-pub fn fetch_events_live(program: str, kubeconfig: str, ctx: KubeContext, kind: str, name: str, ns: str, now_ns: i64) -> Result<Vec<EventInfo>, str> needs { std.sys.Process } {
+pub fn fetch_events_live(program: str, kubeconfig: str, ctx: KubeContext, kind: str, name: str, ns: str, now_ns: i64) -> Result<Vec<EventInfo>, str> needs { std.sys.Process, std.sys.Env } {
     let args: Vec<str> = ["get", "events", "-n", ns.clone(), "-o", "json"]
     let text = run_kubectl(program, kubeconfig, ctx.name, args, 15_000_000_000u64)?
     .Ok(parse_events(text, kind, name, now_ns))
 }
 
-pub fn fetch_yaml_live(program: str, kubeconfig: str, ctx: KubeContext, kind: str, name: str, ns: str) -> Result<str, str> needs { std.sys.Process } {
+pub fn fetch_yaml_live(program: str, kubeconfig: str, ctx: KubeContext, kind: str, name: str, ns: str) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
     let args: Vec<str> = ["get", "${resource_arg(kind)}/${name}".clone(), "-n", ns.clone(), "-o", "yaml"]
     run_kubectl(program, kubeconfig, ctx.name, args, 15_000_000_000u64)
 }
@@ -2932,12 +3303,16 @@ fn shell_quote(s: str) -> str {
     "'${s.replace("'", "'\\''")}'"
 }
 
-pub fn pod_shell_command(program: str, kubeconfig: str, ctx: str, pod: str, ns: str) -> str {
-    "${shell_quote(program)} --kubeconfig ${shell_quote(kubeconfig)} --context ${shell_quote(ctx)} exec -it ${shell_quote(pod)} -n ${shell_quote(ns)} -- sh"
+/// Raw argv for spawning `kubectl exec -it` inside an embedded terminal PTY.
+/// The kubeconfig list is passed through the child `KUBECONFIG` environment variable.
+pub fn pod_shell_spawn_args(ctx: str, pod: str, ns: str) -> Vec<str> {
+    ["--context", ctx.clone(), "exec", "-it", pod.clone(), "-n", ns.clone(), "--", "sh"]
 }
 
-pub fn edit_yaml_command(program: str, kubeconfig: str, ctx: str, kind: str, name: str, ns: str) -> str {
-    "${shell_quote(program)} --kubeconfig ${shell_quote(kubeconfig)} --context ${shell_quote(ctx)} edit ${shell_quote("${resource_arg(kind)}/${name}")} -n ${shell_quote(ns)}"
+/// Raw argv for spawning `kubectl edit` inside an embedded terminal PTY.
+/// The kubeconfig list is passed through the child `KUBECONFIG` environment variable.
+pub fn edit_yaml_spawn_args(ctx: str, kind: str, name: str, ns: str) -> Vec<str> {
+    ["--context", ctx.clone(), "edit", "${resource_arg(kind)}/${name}", "-n", ns.clone()]
 }
 
 fn run_plain(program: str, args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
@@ -2974,16 +3349,18 @@ pub fn copy_to_clipboard(text: str, suffix: u64) -> Result<(), str> needs { std.
     }
 }
 
-pub fn open_in_terminal(command: str, suffix: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let settings = settings_file_path()
-    let base_dir = std.path.parent(settings) catch { NotFound {} => return .Err("Couldn't resolve the settings folder.") }
-    let scripts_dir = "${base_dir}/shells"
-    std.sys.Fs.make_dir_all(scripts_dir) catch { std.sys.IoError { .. } => return .Err("Couldn't create the shell scripts folder.") }
-    let path = "${scripts_dir}/plexus-${suffix}.command"
-    let script = "#!/bin/zsh\n${command}\necho\necho \"[Plexus] Command finished. You can close this window.\"\n"
-    std.sys.write_text(path, script) catch { std.sys.IoError { .. } => return .Err("Couldn't write the terminal script.") }
-    run_plain("/bin/chmod", ["700", path.clone()])?
-    run_plain("/usr/bin/open", ["-a", "Terminal", path])
+/// Reads the system clipboard as UTF-8 text for terminal paste.
+pub fn read_clipboard_text() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/pbpaste")
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if exit_ok(out) && !out.timed_out {
+        .Some(out.stdout.clone())
+    } else {
+        .None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3094,6 +3471,18 @@ fn clamp_window_dim(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
 
 fn sanitize_settings(move p: PersistedSettings) -> PersistedSettings {
     let out = p
+    out.kubeconfig = out.kubeconfig.trim()
+    out.kubeconfigs = normalize_kubeconfig_paths(out.kubeconfigs)
+    if out.kubeconfigs.is_empty() && !out.kubeconfig.is_empty() {
+        let legacy: Vec<str> = []
+        legacy.push(out.kubeconfig.clone())
+        out.kubeconfigs = move legacy
+    }
+    if out.kubeconfigs.len() > 0u64 {
+        out.kubeconfig = out.kubeconfigs[0u64].clone()
+    } else {
+        out.kubeconfig = ""
+    }
     out.zoom_milli = clamp_zoom_milli(out.zoom_milli)
     out.window_w = clamp_window_dim(out.window_w, 1480.0, 900.0, 6000.0)
     out.window_h = clamp_window_dim(out.window_h, 1000.0, 600.0, 4000.0)
@@ -3134,9 +3523,25 @@ fn write_persisted(path: str, move cfg: PersistedSettings) -> Result<(), str> ne
     .Ok(())
 }
 
-pub fn save_settings(kubeconfig: str, ctx: str, zoom_milli: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+priv fn save_settings(kubeconfig: str, ctx: str, zoom_milli: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let paths: Vec<str> = []
+    if !kubeconfig.trim().is_empty() {
+        paths.push(kubeconfig.clone())
+    }
+    save_settings_list(paths, ctx, zoom_milli)
+}
+
+/// Saves the ordered kubeconfig file list, selected context, and zoom. The legacy
+/// `kubeconfig` field mirrors the first path so older Plexus builds can still read it.
+pub fn save_settings_list(paths: Vec<str>, ctx: str, zoom_milli: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
     let cfg = load_persisted_settings()
-    cfg.kubeconfig = kubeconfig.clone()
+    let clean = normalize_kubeconfig_paths(paths)
+    cfg.kubeconfigs = clean.clone()
+    if clean.len() > 0u64 {
+        cfg.kubeconfig = clean[0u64].clone()
+    } else {
+        cfg.kubeconfig = ""
+    }
     cfg.context = ctx.clone()
     cfg.zoom_milli = clamp_zoom_milli(zoom_milli)
     write_persisted(settings_file_path(), cfg)

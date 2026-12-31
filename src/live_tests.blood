@@ -244,6 +244,7 @@ test "assemble_snapshot links pod metrics to the longest matching workload and c
 test "settings JSON round-trips zoom, window size, and column widths with legacy defaults" {
     let encoded = std.json.encode(PersistedSettings {
         kubeconfig: "/tmp/kind config"
+        kubeconfigs: ["/tmp/kind config", "/tmp/extra config"]
         context: "kind-dev"
         zoom_milli: 1300u64
         window_w: 1640.0f32
@@ -252,18 +253,45 @@ test "settings JSON round-trips zoom, window size, and column widths with legacy
     })
     let parsed = parse_persisted_settings(encoded) ?? PersistedSettings {}
     assert parsed.kubeconfig == "/tmp/kind config" && parsed.context == "kind-dev" && parsed.zoom_milli == 1300u64
+    assert parsed.kubeconfigs.len() == 2u64 && parsed.kubeconfigs[1u64] == "/tmp/extra config"
     assert (parsed.window_w - 1640.0).abs() < 0.001 && (parsed.window_h - 1120.0).abs() < 0.001
     assert parsed.col_widths.len() == 7u64 && (parsed.col_widths[0u64] - 0.3).abs() < 0.001
     assert parse_persisted_settings("not json").is_none()
 
     let old = parse_persisted_settings("{\"kubeconfig\":\"/tmp/old\",\"context\":\"ctx\"}") ?? PersistedSettings {}
     assert old.kubeconfig == "/tmp/old" && old.zoom_milli == 1000u64
+    assert old.kubeconfigs.len() == 1u64 && old.kubeconfigs[0u64] == "/tmp/old"
     assert (old.window_w - 1480.0).abs() < 0.001 && (old.window_h - 1000.0).abs() < 0.001
     assert old.col_widths.len() == 7u64 && (old.col_widths[0u64] - 0.25).abs() < 0.001
 
     let clamped = parse_persisted_settings("{\"kubeconfig\":\"/k\",\"context\":\"c\",\"window_w\":50,\"window_h\":99999,\"col_widths\":[1,2,3]}") ?? PersistedSettings {}
     assert (clamped.window_w - 900.0).abs() < 0.001 && (clamped.window_h - 4000.0).abs() < 0.001
     assert clamped.col_widths.len() == 7u64 && (clamped.col_widths[0u64] - 0.25).abs() < 0.001
+}
+
+test "kubeconfig lists normalize, dedupe, join, split, and persist in order" {
+    let dirs: Vec<str> = ["/tmp/a", " /tmp/b ", "/tmp/a", "", "/tmp/c"]
+    let clean = normalize_kubeconfig_paths(dirs)
+    assert clean.len() == 3u64 && clean[0u64] == "/tmp/a" && clean[1u64] == "/tmp/b" && clean[2u64] == "/tmp/c"
+    assert kubeconfig_env_value(clean.clone()) == "/tmp/a:/tmp/b:/tmp/c"
+    let split = split_kubeconfig_env("/tmp/a:/tmp/b:/tmp/a")
+    assert split.len() == 2u64 && split[0u64] == "/tmp/a" && split[1u64] == "/tmp/b"
+    assert split.is_empty() == false
+    let removed = remove_kubeconfig_path(clean.clone(), 1u64)
+    assert removed.len() == 2u64 && removed[0u64] == "/tmp/a" && removed[1u64] == "/tmp/c"
+    assert remove_kubeconfig_path(clean, 9u64).len() == 3u64
+    assert kubeconfig_env_value(Vec.new()) == ""
+
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-multi-kubeconfig-test")
+        assert save_settings_list(clean.clone(), "prod", 1100u64).is_ok()
+        let loaded = load_persisted_settings()
+        assert loaded.kubeconfigs.len() == 3u64 && loaded.kubeconfigs[2u64] == "/tmp/c"
+        assert loaded.kubeconfig == "/tmp/a" && loaded.context == "prod" && loaded.zoom_milli == 1100u64
+        assert save_settings_list(Vec.new(), "", 1000u64).is_ok()
+        let cleared = load_persisted_settings()
+        assert cleared.kubeconfigs.is_empty() && cleared.kubeconfig.is_empty() && cleared.context.is_empty()
+    }
 }
 
 test "window size and column widths persist across other settings updates" {
@@ -296,14 +324,19 @@ test "window size and column widths persist across other settings updates" {
     }
 }
 
-test "run_kubectl builds the command line, returns stdout, and reports failures" {
-    provide { std.sys.SystemProcess } {
+test "run_kubectl exports merged KUBECONFIG, returns stdout, and reports failures" {
+    provide { std.sys.SystemProcess, std.sys.Env.Test } {
         let out = run_kubectl("/bin/echo", "/tmp/kc", "kind-dev", ["get", "pods"], 5_000_000_000u64)
         assert out is .Ok(_)
         if out is .Ok(text) {
-            assert text.contains("--kubeconfig /tmp/kc")
             assert text.contains("--context kind-dev")
             assert text.contains("get pods")
+            assert !text.contains("--kubeconfig")
+        }
+        let env_out = run_kubectl("/usr/bin/env", "/tmp/a:/tmp/b", "", Vec.new(), 5_000_000_000u64)
+        assert env_out is .Ok(_)
+        if env_out is .Ok(text) {
+            assert text.contains("KUBECONFIG=/tmp/a:/tmp/b")
         }
         let blank = run_kubectl("/usr/bin/true", "", "", Vec.new(), 5_000_000_000u64)
         assert blank is .Ok(_)
@@ -414,11 +447,17 @@ test "detail parsing extracts labels, annotations, selector, images, and contain
     assert (with_metrics[1u64].cpu_m - 4.0).abs() < 0.01 && (with_metrics[1u64].mem_mi - 125.0).abs() < 0.01
 }
 
-test "terminal commands quote kubeconfig paths, contexts, and resource names safely" {
-    let shell = pod_shell_command("/opt/homebrew/bin/kubectl", "/Users/ada/My Configs/kube.yaml", "kind dev", "web-abc-123", "shop")
-    assert shell == "'/opt/homebrew/bin/kubectl' --kubeconfig '/Users/ada/My Configs/kube.yaml' --context 'kind dev' exec -it 'web-abc-123' -n 'shop' -- sh"
-    let edit = edit_yaml_command("kubectl", "/tmp/ada's kube.yaml", "prod-eu", "Deployment", "web", "shop")
-    assert edit == "'kubectl' --kubeconfig '/tmp/ada'\\''s kube.yaml' --context 'prod-eu' edit 'deployment/web' -n 'shop'"
+test "terminal spawn argv passes context and resource names literally" {
+    let shell = pod_shell_spawn_args("kind dev", "web-abc-123", "shop")
+    assert shell.len() == 9u64
+    assert shell[0u64] == "--context" && shell[1u64] == "kind dev"
+    assert shell[2u64] == "exec" && shell[3u64] == "-it" && shell[4u64] == "web-abc-123"
+    assert shell[5u64] == "-n" && shell[6u64] == "shop" && shell[7u64] == "--" && shell[8u64] == "sh"
+    let edit = edit_yaml_spawn_args("prod-eu", "Deployment", "web", "shop")
+    assert edit.len() == 6u64
+    assert edit[0u64] == "--context" && edit[1u64] == "prod-eu"
+    assert edit[2u64] == "edit" && edit[3u64] == "deployment/web"
+    assert edit[4u64] == "-n" && edit[5u64] == "shop"
 }
 
 test "service selector matching and event parsing handle real API shapes" {
@@ -447,6 +486,36 @@ test "service selector matching and event parsing handle real API shapes" {
     assert evs[0u64].count == 3u64 && evs[0u64].source == "deployment-controller · node-1"
     let none = parse_events(events, "Service", "web", test_now())
     assert none.is_empty()
+}
+
+test "watch stream script watches inventory APIs and keeps secrets metadata-only" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-watch-script")
+        let script = watch_stream_script("kubectl", "/tmp/kubeconfig", "demo", 123u64)
+        assert script.contains("/api/v1/pods?watch=true&allowWatchBookmarks=true")
+        assert script.contains("/api/v1/namespaces?watch=true&allowWatchBookmarks=true")
+        assert script.contains("/apis/apps/v1/deployments?watch=true&allowWatchBookmarks=true")
+        assert script.contains("/apis/batch/v1/jobs?watch=true&allowWatchBookmarks=true")
+        assert script.contains("--port=0")
+        assert script.contains("KUBECONFIG='/tmp/kubeconfig' 'kubectl' --context 'demo' proxy")
+        assert script.contains("'secrets'")
+        assert script.contains("jsonpath={.type}")
+        assert !script.contains("/api/v1/secrets?watch=true")
+    }
+}
+
+test "watch stream size tracks event file growth and removal" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-watch-size")
+        let paths = watch_stream_paths(77u64)
+        assert watch_stream_size(77u64) == 0u64
+        std.sys.Fs.make_dir_all("/tmp/plexus-watch-size/jobs")?
+        std.sys.Fs.write(paths.events, std.bytes.of_str("watch-event
+"))?
+        assert watch_stream_size(77u64) == 12u64
+        remove_watch_stream_files(77u64)
+        assert watch_stream_size(77u64) == 0u64
+    }
 }
 
 test "packaged app font path points at Contents/Resources" {
@@ -487,7 +556,13 @@ test "log stream args request follow and overlap matching dedupes reconnect tail
     assert args.contains("logs")
     assert args.contains("--follow=true")
     assert args.contains("--prefix=true")
+    assert args.contains("--timestamps=true")
     assert args.contains("--tail=500")
+    let resume = logs_resume_stream_args("Deployment", "web", "shop", [("app", "web")], "", "2026-12-31T07:57:38.548955900Z")
+    assert resume.contains("--since-time=2026-12-31T07:57:38.548955900Z")
+    assert resume.contains("--timestamps=true")
+    assert resume.contains("--follow=true")
+    assert !resume.contains("--tail=500")
     let (wait0, drop0) = log_stream_overlap(Vec.new(), ["a", "b"].to_vec())
     assert !wait0 && drop0 == 0u64
     let existing: Vec<str> = ["a", "b", "c", "d"].to_vec()
@@ -503,11 +578,28 @@ test "log stream args request follow and overlap matching dedupes reconnect tail
     assert !wait5 && drop5 == 0u64
 }
 
+test "log timestamps strip cleanly and the resume cursor only moves forward" {
+    let prefixed = "[pod/web-0/web] 2026-12-31T07:57:38.548949358Z 2026/12/31 07:57:38 hello"
+    assert log_line_timestamp(prefixed) == "2026-12-31T07:57:38.548949358Z"
+    assert strip_log_timestamp(prefixed) == "[pod/web-0/web] 2026/12/31 07:57:38 hello"
+    let bare = "2026-12-31T07:57:38.548949358Z hello"
+    assert log_line_timestamp(bare) == "2026-12-31T07:57:38.548949358Z"
+    assert strip_log_timestamp(bare) == "hello"
+    assert strip_log_timestamp("plain log line") == "plain log line"
+    assert log_line_timestamp("plain log line") == ""
+    let cursor = latest_log_timestamp("", "2026-12-31T07:57:39.000000000Z")
+    assert cursor == "2026-12-31T07:57:39.000000000Z"
+    let older = latest_log_timestamp(cursor.clone(), "2026-12-31T07:57:38.000000000Z")
+    assert older == cursor
+    let newer = latest_log_timestamp(cursor, "2026-12-31T07:57:40.000000000Z")
+    assert newer == "2026-12-31T07:57:40.000000000Z"
+}
+
 test "log stream script redirects output and writes its exit status" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-stream-test")
         let script = log_stream_script("/opt/homebrew/bin/kubectl", "/tmp/my kube.yaml", "kind dev", 7u64, ["logs", "pod/web-0", "-n", "shop"])
-        assert script.contains("'/opt/homebrew/bin/kubectl' --kubeconfig '/tmp/my kube.yaml' --context 'kind dev' 'logs' 'pod/web-0' '-n' 'shop' > '/tmp/plexus-stream-test/jobs/7.stream.out' 2> '/tmp/plexus-stream-test/jobs/7.stream.err'")
+        assert script.contains("KUBECONFIG='/tmp/my kube.yaml' '/opt/homebrew/bin/kubectl' --context 'kind dev' 'logs' 'pod/web-0' '-n' 'shop' > '/tmp/plexus-stream-test/jobs/7.stream.out' 2> '/tmp/plexus-stream-test/jobs/7.stream.err'")
         assert script.contains("code=$?\n")
         assert script.contains("printf '%s' \"$$code\" > '/tmp/plexus-stream-test/jobs/7.stream.status.tmp' && mv '/tmp/plexus-stream-test/jobs/7.stream.status.tmp' '/tmp/plexus-stream-test/jobs/7.stream.status'")
     }

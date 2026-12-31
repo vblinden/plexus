@@ -1,0 +1,161 @@
+/// Embedded terminal helpers and host-event bridge for `ui.terminal.PaneState`.
+namespace plexus
+
+pub const TERMINAL_TICK_MS: i64 = 16i64
+pub const TERMINAL_MINIMIZED_TICK_MS: i64 = 200i64
+pub const TERMINAL_HEADER_H: f32 = 40.0f32
+pub const TERMINAL_FONT_PT: f32 = 13.0f32
+
+/// Map a `ui.KeyIn` to the scalar/`HOST_KEY_*` code `ui.terminal` expects in a `HostEvent`.
+pub fn terminal_host_key_code(key: ui.KeyIn) -> Option<i32> {
+    match key {
+        .Tab => .Some(ui.engine.HOST_KEY_TAB)
+        .Enter => .Some(ui.engine.HOST_KEY_ENTER)
+        .Escape => .Some(ui.engine.HOST_KEY_ESCAPE)
+        .Space => .Some(ui.engine.HOST_KEY_SPACE)
+        .Backspace => .Some(ui.engine.HOST_KEY_BACKSPACE)
+        .Insert => .Some(ui.engine.HOST_KEY_INSERT)
+        .Delete => .Some(ui.engine.HOST_KEY_DELETE)
+        .Home => .Some(ui.engine.HOST_KEY_HOME)
+        .End => .Some(ui.engine.HOST_KEY_END)
+        .PageUp => .Some(ui.engine.HOST_KEY_PAGE_UP)
+        .PageDown => .Some(ui.engine.HOST_KEY_PAGE_DOWN)
+        .Left => .Some(ui.engine.HOST_KEY_LEFT)
+        .Right => .Some(ui.engine.HOST_KEY_RIGHT)
+        .Up => .Some(ui.engine.HOST_KEY_UP)
+        .Down => .Some(ui.engine.HOST_KEY_DOWN)
+        .F { n } => {
+            if n < 1u8 || n > 12u8 {
+                .None
+            } else {
+                .Some(ui.engine.HOST_KEY_F1 + (n - 1u8).to_i32())
+            }
+        }
+        .Char { ch } => .Some(ch.to_i32())
+        .Hotkey { .. } => .None
+    }
+}
+
+pub fn terminal_mods_bits(mods: ui.Mods, repeat: bool) -> u32 {
+    let bits = ui.engine.mac_mod_bits(mods)
+    if repeat { bits | ui.engine.MOD_REPEAT } else { bits }
+}
+
+fn terminal_pt_fx(v: f32) -> i32 {
+    if !std.f32.is_finite(v) {
+        0i32
+    } else {
+        let scaled = v * 16.0f32
+        if scaled > 2_000_000_000.0f32 {
+            2_000_000_000i32
+        } else if scaled < -2_000_000_000.0f32 {
+            -2_000_000_000i32
+        } else {
+            scaled.to_i32()
+        }
+    }
+}
+
+pub fn terminal_key_host_event(key: ui.KeyIn, mods: ui.Mods, repeat: bool, time_ns: u64) -> Option<ui.engine.HostEvent> {
+    let code = match terminal_host_key_code(key) {
+        .Some(c) => c,
+        .None => return .None
+    }
+    .Some(ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY
+        mods: terminal_mods_bits(mods, repeat)
+        a: code
+        b: 0i32
+        t_ns: time_ns
+    })
+}
+
+pub fn terminal_key_up_host_event(key: ui.KeyIn, mods: ui.Mods, time_ns: u64) -> Option<ui.engine.HostEvent> {
+    let code = match terminal_host_key_code(key) {
+        .Some(c) => c,
+        .None => return .None
+    }
+    .Some(ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY_UP
+        mods: terminal_mods_bits(mods, false)
+        a: code
+        b: 0i32
+        t_ns: time_ns
+    })
+}
+
+pub fn terminal_mods_host_event(mods: ui.Mods, time_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {
+        kind: ui.engine.EV_MODS
+        mods: terminal_mods_bits(mods, false)
+        a: 0i32
+        b: 0i32
+        t_ns: time_ns
+    }
+}
+
+pub fn terminal_focus_host_event(focused: bool, time_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {
+        kind: if focused { ui.engine.EV_FOCUS } else { ui.engine.EV_BLUR }
+        mods: 0u32
+        a: 0i32
+        b: 0i32
+        t_ns: time_ns
+    }
+}
+
+/// `phase`: 1 down, 2 move, 3 up, 4 cancel.
+pub fn terminal_pointer_host_event(phase: u8, x: f32, y: f32, mods: ui.Mods, time_ns: u64) -> Option<ui.engine.HostEvent> {
+    let kind: u32 = if phase == 1u8 {
+        ui.engine.EV_DOWN
+    } else if phase == 3u8 || phase == 4u8 {
+        ui.engine.EV_UP
+    } else if phase == 2u8 {
+        ui.engine.EV_MOVE
+    } else {
+        return .None
+    }
+    .Some(ui.engine.HostEvent {
+        kind
+        mods: terminal_mods_bits(mods, false)
+        a: terminal_pt_fx(x)
+        b: terminal_pt_fx(y)
+        t_ns: time_ns
+    })
+}
+
+pub fn terminal_wheel_host_event(
+    dx: f32,
+    dy: f32,
+    precise: bool,
+    mods: ui.Mods,
+    time_ns: u64,
+) -> ui.engine.HostEvent {
+    let safe_dx = if std.f32.is_finite(dx) { dx } else { 0.0f32 }
+    let safe_dy = if std.f32.is_finite(dy) { dy } else { 0.0f32 }
+    ui.engine.HostEvent {
+        kind: ui.engine.EV_SCROLL
+        mods: ui.engine.pack_wheel_mods(mods, ui.ScrollPhase.None, ui.ScrollPhase.None, precise)
+        a: terminal_pt_fx(0.0f32 - safe_dx)
+        b: terminal_pt_fx(0.0f32 - safe_dy)
+        t_ns: time_ns
+    }
+}
+
+pub fn terminal_exit_label(status: pty.ExitStatus) -> str {
+    match status {
+        .Exited(code) => {
+            if code == 0u32 {
+                "Finished"
+            } else {
+                "Exited ${code}"
+            }
+        }
+        .Signaled(sig) => "Signal ${sig}"
+        .Unknown => "Process ended"
+    }
+}
+
+pub fn terminal_exit_banner(label: str) -> str {
+    "\r\n[${label}. Press Enter or click Close to return.]\r\n"
+}

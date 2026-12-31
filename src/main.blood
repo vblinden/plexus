@@ -4,12 +4,12 @@ namespace plexus
 /// User font slot for OpenMono; the built-in FACE_MONO slot cannot be overridden.
 pub const FACE_OPENMONO: u8 = 16u8
 const SIDEBAR_W: f32 = 396.0
-const LIVE_POLL_MS: i64 = 5000i64
+const WATCH_TICK_MS: i64 = 150i64
+const WATCH_RETRY_MS: i64 = 5000i64
 const LIVE_POLL_POLL_MS: i64 = 55i64
 const LIVE_POLL_TIMEOUT_NS: u64 = 5_000_000_000u64
 const LOG_STREAM_TICK_MS: i64 = 200i64
 const LOG_STREAM_TAIL: u64 = 500u64
-const LOG_STREAM_MAX_LINES: u64 = 5000u64
 const LOG_STREAM_RETRY_MS: u64 = 400u64
 const LOG_STREAM_RETRY_MAX_MS: u64 = 5000u64
 const LOG_STREAM_SETTLE_NS: u64 = 350_000_000u64
@@ -119,6 +119,41 @@ pub struct PendingAction {
     ns: str
 }
 
+/// One shell or edit session tab backed by `ui.terminal.PaneState` and a hot-boxed
+/// `ui.terminal.LocalSession` PTY handle.
+pub struct TerminalTab {
+    pane: ui.terminal.PaneState
+    tracker: ui.terminal.InputTracker
+    session_handle: u64
+    op: u8
+    title: str
+    context: str
+    kind: str
+    name: str
+    ns: str
+    exited: bool
+    exit_ok: bool
+    exit_label: str
+    eof: bool
+    ptr_x: f32
+    ptr_y: f32
+    edit_refreshed: bool
+    read_buf: std.bytes.Bytes
+}
+
+/// State for the embedded terminal drawer: multiple tabs, minimized bar, and 1/3 or maximized height.
+pub struct TerminalUi {
+    tabs: Vec<TerminalTab>
+    active: u64
+    minimized: bool
+    maximized: bool
+    metrics_ready: bool
+    metrics_scale: f32
+    want_w: f32
+    want_h: f32
+    resize_pending: bool
+}
+
 pub struct AppState {
     clusters: Vec<Cluster>
     cluster_ix: u64
@@ -145,6 +180,10 @@ pub struct AppState {
     onboarding_error: str
     onboarding_from_workspace: bool
     kubeconfig_path: str
+    kubeconfig_paths: Vec<str>
+    settings_open: bool
+    settings_error: str
+    settings_section: u64
     contexts: Vec<KubeContext>
     selected_context: u64
     live_summary: Option<LiveSummary>
@@ -175,10 +214,16 @@ pub struct AppState {
     col_drag_start: Vec<f32>
     col_drag_avail: f32
     col_hover: bool
-    poll_gen: u64
+    watch_job: u64
+    watch_pid: u32
+    watch_context: str
+    watch_offset: u64
+    watch_gen: u64
     poll_job: u64
     poll_started_ns: u64
     poll_context: str
+    refreshing: bool
+    refresh_manual: bool
     connection_lost: bool
     connection_error: str
     text_drag_phase: u8
@@ -218,11 +263,15 @@ pub struct AppState {
     log_stream_offset: u64
     log_stream_sync: bool
     log_stream_sync_buf: Vec<str>
+    log_stream_since_time: str
     log_stream_retry_ns: u64
     log_stream_backoff_ms: u64
     log_stream_started_ns: u64
     log_tick_gen: u64
     log_tick_on: bool
+    terminal: Option<TerminalUi>
+    terminal_tick_gen: u64
+    terminal_dirty: bool
     update_checking: bool
     update_installing: bool
     update_checked_once: bool
@@ -294,8 +343,23 @@ pub enum Msg {
     ColumnDrag { col: u64, next_col: u64, phase: u8, dx: f32, avail: f32 }
     ColumnHover { over: bool }
     HoverTip { text: str, x: f32, y: f32 }
-    LivePollTick { gen: u64 }
+    WatchTick { gen: u64 }
+    WatchRetry { gen: u64 }
     LogsPollTick { gen: u64 }
+    TerminalTick { gen: u64 }
+    TerminalKey { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
+    TerminalKeyUp { key: ui.KeyIn, mods: ui.Mods }
+    TerminalMods { mods: ui.Mods }
+    TerminalText { text: str }
+    TerminalCompose { text: str, caret: u64 }
+    TerminalPointer { phase: u8, x: f32, y: f32, mods: ui.Mods, time_ns: u64 }
+    TerminalWheel { dx: f32, dy: f32, precise: bool, mods: ui.Mods, time_ns: u64 }
+    TerminalFocus { focused: bool }
+    TerminalPickTab { ix: u64 }
+    TerminalCloseTab { ix: u64 }
+    TerminalToggleMinimize
+    TerminalToggleMaximize
+    CloseTerminal
     PollSnapshot { id: u64 }
     RetryLivePoll
     UpdatePoll
@@ -305,6 +369,11 @@ pub enum Msg {
     TextEditIgnored
     TextDrag { field: u64, x: f32, y: f32, phase: u8, end: u32 }
     GoToContextPicker
+    OpenSettings
+    CloseSettings
+    SettingsAddKubeconfig
+    SettingsRemoveKubeconfig { ix: u64 }
+    SettingsSection { ix: u64 }
     ZoomIn
     ZoomOut
     ZoomReset
@@ -338,6 +407,10 @@ fn blank_state() -> AppState {
         onboarding_error: ""
         onboarding_from_workspace: false
         kubeconfig_path: ""
+        kubeconfig_paths: []
+        settings_open: false
+        settings_error: ""
+        settings_section: 0u64
         contexts: []
         selected_context: 0u64
         live_summary: .None
@@ -368,10 +441,16 @@ fn blank_state() -> AppState {
         col_drag_start: []
         col_drag_avail: 1.0f32
         col_hover: false
-        poll_gen: 0u64
+        watch_job: 0u64
+        watch_pid: 0u32
+        watch_context: ""
+        watch_offset: 0u64
+        watch_gen: 0u64
         poll_job: 0u64
         poll_started_ns: 0u64
         poll_context: ""
+        refreshing: false
+        refresh_manual: false
         connection_lost: false
         connection_error: ""
         text_drag_phase: 0u8
@@ -411,11 +490,15 @@ fn blank_state() -> AppState {
         log_stream_offset: 0u64
         log_stream_sync: false
         log_stream_sync_buf: []
+        log_stream_since_time: ""
         log_stream_retry_ns: 0u64
         log_stream_backoff_ms: LOG_STREAM_RETRY_MS
         log_stream_started_ns: 0u64
         log_tick_gen: 0u64
         log_tick_on: false
+        terminal: .None
+        terminal_tick_gen: 0u64
+        terminal_dirty: false
         update_checking: false
         update_installing: false
         update_checked_once: false
@@ -429,11 +512,17 @@ fn blank_state() -> AppState {
 }
 
 fn enter_demo(mut s: AppState) {
-    cancel_live_poll_timer(mut s)
+    s.watch_gen += 1u64
+    s.watch_job = 0u64
+    s.watch_pid = 0u32
+    s.watch_context = ""
+    s.watch_offset = 0u64
     s.poll_job = 0u64
     s.poll_started_ns = 0u64
     s.connection_lost = false
     s.connection_error = ""
+    s.refreshing = false
+    s.refresh_manual = false
     let cs = clusters()
     let first_prefix = cs[0u64].prefix.clone()
     let first = NavSnapshot { screen: .Browse, tab: .Applications, ns_ix: std.u64.MAX }
@@ -459,6 +548,10 @@ fn enter_demo(mut s: AppState) {
     s.onboarding_error = ""
     s.onboarding_from_workspace = false
     s.kubeconfig_path = ""
+    s.kubeconfig_paths.clear()
+    s.settings_open = false
+    s.settings_error = ""
+    s.settings_section = 0u64
     s.contexts.clear()
     s.selected_context = 0u64
     s.live_summary = .None
@@ -858,10 +951,17 @@ fn sidebar_logo_row(mut v: ui.View<Msg>, s: AppState) {
             let ns = txt(mut v, 17.5, ui.FACE_SEMIBOLD, text_primary())
             v.text("name", cluster_name, ns)
             v.row("connection", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                let dot = v.style(ui.Style { bg: .Some(if connected { green() } else { red() }), corners: .Circle })
+                let dot_color = if !connected { red() } else if s.refreshing { blue() } else { green() }
+                let dot = v.style(ui.Style { bg: .Some(dot_color), corners: .Circle })
                 v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot })
                 let cs = txt(mut v, 13.5, ui.FACE_REGULAR, if connected { text_muted() } else { red() })
-                let state_text = if connected { "Connected" } else { "Disconnected" }
+                let state_text = if !connected {
+                    "Disconnected"
+                } else if s.refreshing {
+                    "Refreshing…"
+                } else {
+                    "Connected"
+                }
                 v.text("state", state_text, cs)
             }
             if !connected && s.source is .Live && s.connection_lost && !s.connection_error.is_empty() {
@@ -1010,6 +1110,10 @@ fn sidebar(mut v: ui.View<Msg>, s: AppState) {
                 })
             })
 
+        })
+        let foot_pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 12.0 } })
+        v.col("sidebar_footer", ui.Box { w: .Fill, h: .Hug, style: foot_pad }, |mut v| {
+            nav_row(mut v, "nav_settings", "settings", "Settings", s.settings_open, .OpenSettings)
         })
     })
 }
@@ -1659,6 +1763,7 @@ fn cluster_menu_layer(mut v: ui.View<Msg>, s: AppState) {
                 let reload_label = if s.source is .Live { "Refresh cluster data" } else { "Reload demo data" }
                 cluster_menu_row(mut v, "reload", "arrow.clockwise", reload_label, .ReloadData)
                 cluster_menu_row(mut v, "change_kubeconfig", "folder", "Change kubeconfig…", .ChangeKubeconfig)
+                cluster_menu_row(mut v, "settings", "settings", "Settings…", .OpenSettings)
             }
         })
     }
@@ -3872,10 +3977,13 @@ fn onboarding_step_welcome(mut v: ui.View<Msg>, s: AppState) {
 fn onboarding_step_contexts(mut v: ui.View<Msg>, s: AppState) {
     let count = s.contexts.len()
     let noun = if count == 1u64 { "context" } else { "contexts" }
+    let paths = active_kubeconfig_paths(s)
+    let file_count = paths.len()
+    let source_lead = if file_count > 1u64 { "These merged kubeconfigs define" } else { "This kubeconfig defines" }
     v.col("onb_contexts", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
         let ts = txt(mut v, 24.0, ui.FACE_SEMIBOLD, text_primary())
         selectable_text(mut v, "title", "Choose a context", ts)
-        let body = "This kubeconfig defines ${count} ${noun}. Pick the cluster context Plexus should connect to first — you can switch later from the cluster picker."
+        let body = "${source_lead} ${count} ${noun}. Pick the cluster context Plexus should connect to first — you can switch later from the cluster picker."
         let bs = txt(mut v, 14.0, ui.FACE_REGULAR, text_muted())
         v.text("body", body, bs)
 
@@ -3884,10 +3992,12 @@ fn onboarding_step_contexts(mut v: ui.View<Msg>, s: AppState) {
         v.row("onb_file", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, style: file_st, align: .Center, gap: 10.0 }) { mut v =>
             lucide_icon(mut v, "file_icon", "doc.text.fill", 18.0, 14.0, 1u8, ui.IconTint.Color { color: blue() })
             v.col("file_text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                let name = file_tail(s.kubeconfig_path)
+                let first_path = if file_count > 0u64 { paths[0u64].clone() } else { s.kubeconfig_path.clone() }
+                let name = if file_count > 1u64 { "${file_count} kubeconfig files merged" } else { file_tail(first_path.clone()) }
                 let ns = txt(mut v, 13.5, ui.FACE_MEDIUM, text_primary())
                 selectable_text(mut v, "file_name", name, ns)
-                let path_text = abbreviate_path(s.kubeconfig_path)
+                let extra = if file_count > 1u64 { " · +${file_count - 1u64} more" } else { "" }
+                let path_text = "${abbreviate_path(first_path)}${extra}"
                 let pfont = ui.Font.sized(11.5, ui.FACE_REGULAR)
                 let shown = ellipsize(mut v, path_text, pfont, 330.0)
                 let ps = v.style(ui.Style { bg: .Some(clear()), hover_bg: .Some(clear()), pressed_bg: .Some(clear()), pad: ui.Insets.zero(), font: pfont, color: .Some(text_muted()) })
@@ -3963,13 +4073,19 @@ fn onboarding_root(mut v: ui.View<Msg>, s: AppState, vp: ui.Size) {
                 })
             })
         })
-        if s.onboarding_step > 0u64 {
-            v.key(.Enter, ui.Mods {}, .OnboardingConnect)
-            v.key(.Escape, ui.Mods {}, .OnboardingBack)
-        } else if s.onboarding_from_workspace {
-            v.key(.Escape, ui.Mods {}, .OnboardingBack)
+        if !s.settings_open {
+            if s.onboarding_step > 0u64 {
+                v.key(.Enter, ui.Mods {}, .OnboardingConnect)
+                v.key(.Escape, ui.Mods {}, .OnboardingBack)
+            } else if s.onboarding_from_workspace {
+                v.key(.Escape, ui.Mods {}, .OnboardingBack)
+            }
+            zoom_keys(mut v)
         }
-        zoom_keys(mut v)
+        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSettings)
+        if s.settings_open {
+            settings_layer(mut v, s)
+        }
     }
 }
 
@@ -4022,6 +4138,443 @@ fn action_button(mut v: ui.View<Msg>, key: str, label: str, symbol: str, tone: B
 }
 
 // ---------------------------------------------------------------------------
+// Settings
+
+fn settings_error_box(mut v: ui.View<Msg>, message: str) {
+    let bg = ui.Color.over_srgb(c(0x222224), red(), 0.10)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(red().with_alpha(0.28))
+        radius: 9.0
+        pad: ui.Insets.all(10.0)
+    })
+    v.row("settings_error", ui.Box { w: .Fill, h: .Hug, style: st, align: .Start, gap: 9.0 }) { mut v =>
+        lucide_icon(mut v, "err_icon", "exclamationmark.triangle.fill", 18.0, 14.0, 1u8, ui.IconTint.Color { color: red() })
+        let ts = txt(mut v, 12.8, ui.FACE_REGULAR, c(0xf0b9b4))
+        v.col("err_text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.text("message", message, ts)
+        }
+    }
+}
+
+fn settings_panel_size(vp: ui.Size) -> ui.Size {
+    let max_w = std.f32.max(vp.w - 48.0, 320.0)
+    let max_h = std.f32.max(vp.h - 48.0, 260.0)
+    let w = std.f32.max(vp.w * 0.80, 760.0)
+    let h = std.f32.max(vp.h * 0.80, 520.0)
+    ui.Size { w: std.num.min(w, max_w), h: std.num.min(h, max_h) }
+}
+
+fn settings_sidebar_label(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 1.0, right: 10.0, bottom: 1.0 } })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: st, justify: .Center }, |mut v| {
+        let ts = txt(mut v, 10.5, ui.FACE_SEMIBOLD, text_dim())
+        v.text("t", text, ts)
+    })
+}
+
+fn settings_sidebar_item(mut v: ui.View<Msg>, ix: u64, symbol: str, label: str, detail: str, selected: bool) {
+    let id = v.id_at("settings_tab", ix)
+    let base = if selected { soft_tint(c(0x2e2e33)) } else { clear() }
+    let st = v.style(ui.Style {
+        bg: .Some(base)
+        hover_bg: .Some(if selected { soft_tint_hover(c(0x36363c)) } else { c(0x29292d) })
+        pressed_bg: .Some(if selected { soft_tint_hover(c(0x36363c)) } else { c(0x303035) })
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        focus_for: id
+    })
+    v.row_at("settings_tab", ix, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, style: st, align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(.SettingsSection { ix })
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        lucide_icon(mut v, "icon", symbol, 18.0, 14.0, if selected { 1u8 } else { 0u8 }, ui.IconTint.Color { color: if selected { blue() } else { text_muted() } })
+        let ts = txt(mut v, 13.5, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if selected { text_primary() } else { text_secondary() })
+        v.col("label_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.text("label", label, ts)
+        }
+        if !detail.is_empty() {
+            let ds = txt(mut v, 11.5, ui.FACE_REGULAR, if selected { text_secondary() } else { text_dim() })
+            v.text("detail", detail, ds)
+        }
+    }
+}
+
+fn settings_sidebar(mut v: ui.View<Msg>, s: AppState, h: f32) {
+    let paths = active_kubeconfig_paths(s)
+    let st = v.style(ui.Style {
+        bg: .Some(c(0x1f1f22))
+        clip_children: true
+        pad: ui.Insets { left: 12.0, top: 20.0, right: 12.0, bottom: 14.0 }
+    })
+    v.col("settings_sidebar", ui.Box { w: .Fixed { pt: 212.0 }, h: .Fixed { pt: h }, style: st, gap: 3.0 }, |mut v| {
+        v.row("settings_brand", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 8.0 } }, |mut v| {
+            let mark_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c(0x1f1f22), blue(), 0.16)), corners: .Circle })
+            v.row("settings_mark", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, style: mark_st, align: .Center, justify: .Center }) { mut v =>
+                lucide_icon(mut v, "icon", "settings", 17.0, 13.0, 1u8, ui.IconTint.Color { color: blue() })
+            }
+            let ts = txt(mut v, 17.0, ui.FACE_SEMIBOLD, text_primary())
+            v.text("title", "Settings", ts)
+        })
+        v.spacer("brand_gap", .Fixed { pt: 0.0 }, .Fixed { pt: 8.0 })
+        settings_sidebar_label(mut v, "grp_connection", "CONNECTION")
+        let count_label = if paths.len() == 1u64 { "1" } else { "${paths.len()}" }
+        settings_sidebar_item(mut v, 0u64, "folder", "Kubeconfigs", count_label, s.settings_section == 0u64)
+        settings_sidebar_label(mut v, "grp_workspace", "WORKSPACE")
+        let zoom_label = "${s.ui_scale_milli / 10u64}%"
+        settings_sidebar_item(mut v, 1u64, "settings", "Appearance", zoom_label, s.settings_section == 1u64)
+        settings_sidebar_label(mut v, "grp_help", "HELP")
+        settings_sidebar_item(mut v, 2u64, "list.bullet.rectangle", "Shortcuts", "", s.settings_section == 2u64)
+        settings_sidebar_item(mut v, 3u64, "info.circle", "About", "v${APP_VERSION}", s.settings_section == 3u64)
+        v.spacer("sidebar_push", .Fixed { pt: 0.0 }, .Fill)
+        let hs = v.style(ui.Style { bg: .Some(clear()), pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+        v.col("sidebar_hint", ui.Box { w: .Fill, h: .Hug, style: hs, gap: 3.0 }) { mut v =>
+            let ts = txt(mut v, 11.3, ui.FACE_REGULAR, text_dim())
+            v.text("hint", "Changes save automatically.", ts)
+            let ks = txt(mut v, 11.3, ui.FACE_MEDIUM, text_dim())
+            v.text("key", "⌘, opens Settings", ks)
+        }
+    })
+}
+
+fn settings_kubeconfig_row(mut v: ui.View<Msg>, ix: u64, path: str, path_w: f32) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(c(0x1d1d20))
+        border_w: 1.0
+        border: .Some(c(0x323236))
+        radius: 8.0
+        pad: ui.Insets { left: 12.0, top: 7.0, right: 8.0, bottom: 7.0 }
+    })
+    v.row_at("settings_file", ix, ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, style: row_st, align: .Center, gap: 10.0 }) { mut v =>
+        lucide_icon(mut v, "file_icon", "doc.text.fill", 18.0, 14.0, 1u8, ui.IconTint.Color { color: blue() })
+        v.col("file_text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let name = file_tail(path.clone())
+            let ns = txt(mut v, 13.5, ui.FACE_MEDIUM, text_primary())
+            selectable_text(mut v, "file_name", name, ns)
+            let shown = ellipsize(mut v, abbreviate_path(path.clone()), ui.Font.sized(11.5, ui.FACE_REGULAR), std.f32.max(path_w, 80.0))
+            let ps = v.style(ui.Style { bg: .Some(clear()), hover_bg: .Some(clear()), pressed_bg: .Some(clear()), pad: ui.Insets.zero(), font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(text_muted()) })
+            selectable_text(mut v, "file_path", shown, ps)
+        }
+        icon_click(mut v, "settings_remove", "xmark", 28.0, 11.5, text_muted(), c(0x3a3a3e), .SettingsRemoveKubeconfig { ix }, "Remove kubeconfig")
+    }
+}
+
+fn settings_square_button(mut v: ui.View<Msg>, key: str, symbol: str, move msg: Msg, label: str) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(c(0x313134))
+        hover_bg: .Some(c(0x3c3c41))
+        pressed_bg: .Some(c(0x44444a))
+        border_w: 1.0
+        border: .Some(c(0x444448))
+        radius: 7.0
+        focus_for: id
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, style: st, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        lucide_icon(mut v, "icon", symbol, 16.0, 12.5, 1u8, ui.IconTint.Color { color: text_primary() })
+    }
+}
+
+fn settings_card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c(0x1f1f22))
+        border_w: 1.0
+        border: .Some(c(0x333337))
+        radius: 10.0
+        pad: ui.Insets.all(16.0)
+    })
+}
+
+fn settings_kubeconfigs_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
+    let paths = active_kubeconfig_paths(s)
+    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+        v.col("settings_intro", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let ds = txt(mut v, 13.0, ui.FACE_REGULAR, text_muted())
+            let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
+            let l1 = ellipsize(mut v, "Files are merged in order with kubectl — the first file that defines a context wins.", f, inner_w)
+            let l2 = ellipsize(mut v, "Changes apply immediately to the active connection.", f, inner_w)
+            v.text("line1", l1, ds)
+            v.text("line2", l2, ds)
+        }
+        section_label(mut v, "KUBECONFIG FILES")
+        if !s.settings_error.is_empty() {
+            settings_error_box(mut v, s.settings_error)
+        }
+        if paths.is_empty() {
+            v.col("settings_empty_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                let empty_st = v.style(ui.Style { bg: .Some(c(0x1d1d20)), border_w: 1.0, border: .Some(c(0x323236)), radius: 10.0, pad: ui.Insets.all(16.0) })
+                v.col("settings_empty", ui.Box { w: .Fill, h: .Fixed { pt: 112.0 }, style: empty_st, align: .Center, justify: .Center, gap: 7.0 }, |mut v| {
+                    lucide_icon(mut v, "ic", "folder", 24.0, 18.0, 0u8, ui.IconTint.Color { color: text_dim() })
+                    let ts = txt(mut v, 14.0, ui.FACE_MEDIUM, text_secondary())
+                    v.text("title", "No kubeconfig files yet", ts)
+                    let bs = txt(mut v, 12.5, ui.FACE_REGULAR, text_muted())
+                    v.text("body", "Add one or more kubeconfig files to connect to clusters.", bs)
+                })
+            })
+        } else {
+            let path_w = inner_w - 12.0 - 18.0 - 10.0 - 10.0 - 28.0 - 8.0
+            v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                v.col("settings_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    for i in 0..paths.len() {
+                        settings_kubeconfig_row(mut v, i, paths[i].clone(), path_w)
+                    }
+                })
+            })
+        }
+        let demo_bg = s.mode is .Workspace && s.source is .Demo
+        let summary = if paths.len() == 0u64 {
+            "No files configured"
+        } else if demo_bg {
+            if paths.len() == 1u64 { "1 file configured" } else { "${paths.len()} files configured" }
+        } else if paths.len() == 1u64 {
+            "1 file · ${s.contexts.len()} contexts merged"
+        } else {
+            "${paths.len()} files · ${s.contexts.len()} contexts merged"
+        }
+        v.row("settings_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, |mut v| {
+            let ss = txt(mut v, 12.2, ui.FACE_REGULAR, text_dim())
+            v.col("summary_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                selectable_text(mut v, "settings_summary", summary, ss)
+            }
+            v.row("settings_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                onb_secondary_button(mut v, "settings_done", "Done", "", .Fixed { pt: 86.0 }, .CloseSettings)
+                onb_primary_button(mut v, "settings_add", "Add kubeconfig…", "plus", .Fixed { pt: 176.0 }, .SettingsAddKubeconfig)
+            })
+        })
+    })
+}
+
+fn settings_info_row(mut v: ui.View<Msg>, key: str, label: str, value: str, mono: bool) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 12.0 }) { mut v =>
+        let ls = txt(mut v, 13.0, ui.FACE_REGULAR, text_muted())
+        v.col("label_col", ui.Box { w: .Fixed { pt: 152.0 }, h: .Hug }) { mut v =>
+            v.text("label", label, ls)
+        }
+        let font = if mono { ui.Font.sized(13.0, FACE_OPENMONO) } else { ui.Font.sized(13.2, ui.FACE_MEDIUM) }
+        let vs = v.style(ui.Style { bg: .Some(clear()), hover_bg: .Some(clear()), pressed_bg: .Some(clear()), pad: ui.Insets.zero(), font, color: .Some(text_primary()) })
+        v.col("value_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.text("value", value, vs)
+        }
+    }
+}
+
+fn settings_appearance_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
+    let _ = inner_w
+    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, |mut v| {
+        section_label(mut v, "ZOOM")
+        let card_st = settings_card_style(mut v)
+        v.col("zoom_card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 14.0 }, |mut v| {
+            v.row("zoom_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0 }, |mut v| {
+                v.col("zoom_text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    let ts = txt(mut v, 14.0, ui.FACE_MEDIUM, text_primary())
+                    v.text("title", "Interface scale", ts)
+                    let bs = txt(mut v, 12.5, ui.FACE_REGULAR, text_muted())
+                    v.text("body", "Applies to the whole workspace and terminal.", bs)
+                }
+                v.row("zoom_controls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                    settings_square_button(mut v, "zoom_out", "minus", .ZoomOut, "Zoom out")
+                    let val_st = v.style(ui.Style { bg: .Some(c(0x2c2c30)), border_w: 1.0, border: .Some(c(0x404044)), radius: 7.0 })
+                    v.row("zoom_value", ui.Box { w: .Fixed { pt: 68.0 }, h: .Fixed { pt: 34.0 }, style: val_st, align: .Center, justify: .Center }, |mut v| {
+                        let ts = txt(mut v, 13.5, FACE_OPENMONO, text_primary())
+                        v.text("t", "${s.ui_scale_milli / 10u64}%", ts)
+                    })
+                    settings_square_button(mut v, "zoom_in", "plus", .ZoomIn, "Zoom in")
+                })
+            })
+            v.row("zoom_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, |mut v| {
+                let hs = txt(mut v, 12.0, ui.FACE_REGULAR, text_dim())
+                v.text("hint", "Shortcuts: ⌘+ / ⌘− / ⌘0", hs)
+                action_button(mut v, "zoom_reset", "Reset zoom", "arrow.clockwise", .Neutral, .ZoomReset)
+            })
+        })
+        section_label(mut v, "WINDOW")
+        let win_st = settings_card_style(mut v)
+        v.col("window_card", ui.Box { w: .Fill, h: .Hug, style: win_st }, |mut v| {
+            settings_info_row(mut v, "win_size", "Window size", "${s.window_w.to_u64()} × ${s.window_h.to_u64()}", true)
+            settings_info_row(mut v, "win_save", "Memory", "Saved automatically with column widths.", false)
+        })
+    })
+}
+
+fn settings_shortcut_row(mut v: ui.View<Msg>, ix: u64, keys: str, label: str) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } })
+    v.row_at("shortcut_row", ix, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, style: st, align: .Center, gap: 14.0 }) { mut v =>
+        v.col("keys_col", ui.Box { w: .Fixed { pt: 156.0 }, h: .Hug, align: .Start }) { mut v =>
+            let key_st = v.style(ui.Style {
+                bg: .Some(c(0x2c2c30))
+                border_w: 1.0
+                border: .Some(c(0x444448))
+                radius: 5.0
+                pad: ui.Insets.xy(8.0, 3.0)
+            })
+            v.row("keys", ui.Box { w: .Hug, h: .Hug, style: key_st, align: .Center }, |mut v| {
+                let ts = txt(mut v, 11.8, FACE_OPENMONO, text_primary())
+                v.text("t", keys, ts)
+            })
+        }
+        let ls = txt(mut v, 13.2, ui.FACE_REGULAR, text_secondary())
+        v.col("label_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.text("label", label, ls)
+        }
+    }
+}
+
+fn settings_shortcuts_body(mut v: ui.View<Msg>, inner_w: f32) {
+    let _ = inner_w
+    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+        section_label(mut v, "KEYBOARD SHORTCUTS")
+        let card_st = settings_card_style(mut v)
+        v.scroll("settings_shortcuts_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.col("shortcuts_card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }, |mut v| {
+                let keys: [str; 9] = ["⌘,", "⌘F", "⌘R", "⌘+ / ⌘=", "⌘−", "⌘0", "Esc", "Enter", "⌘C"]
+                let labels: [str; 9] = [
+                    "Open settings",
+                    "Find or search on the current screen",
+                    "Refresh cluster data or reload demo data",
+                    "Zoom in",
+                    "Zoom out",
+                    "Reset zoom",
+                    "Close menus, go back, or cancel onboarding",
+                    "Connect to the selected context in onboarding",
+                    "Copy selected text, logs, or YAML",
+                ]
+                for i in 0..9u64 {
+                    settings_shortcut_row(mut v, i, keys[i], labels[i])
+                }
+            })
+        })
+    })
+}
+
+fn settings_about_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
+    let _ = inner_w
+    let paths = active_kubeconfig_paths(s)
+    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+    v.scroll("settings_about_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("about_content", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }, |mut v| {
+            section_label(mut v, "APPLICATION")
+            let card_st = settings_card_style(mut v)
+            v.col("about_card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 14.0 }, |mut v| {
+                v.row("about_brand", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0 }, |mut v| {
+                    let mark_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c(0x1f1f22), blue(), 0.16)), border_w: 1.0, border: .Some(blue().with_alpha(0.32)), radius: 12.0 })
+                    v.row("about_mark", ui.Box { w: .Fixed { pt: 54.0 }, h: .Fixed { pt: 54.0 }, style: mark_st, align: .Center, justify: .Center }) { mut v =>
+                        lucide_icon(mut v, "icon", "square.stack.3d.up.fill", 26.0, 20.0, 1u8, ui.IconTint.Color { color: blue() })
+                    }
+                    v.col("about_text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                        let ts = txt(mut v, 21.0, ui.FACE_SEMIBOLD, text_primary())
+                        v.text("name", "Plexus", ts)
+                        let vs = txt(mut v, 12.5, FACE_OPENMONO, text_muted())
+                        v.text("version", "Version v${APP_VERSION}", vs)
+                    }
+                })
+                let ds = txt(mut v, 13.2, ui.FACE_REGULAR, text_secondary())
+                v.text("about_desc", "A native macOS Kubernetes workspace built with Blood and blood/ui.", ds)
+            })
+            section_label(mut v, "STATUS")
+            let info_st = settings_card_style(mut v)
+            v.col("about_info", ui.Box { w: .Fill, h: .Hug, style: info_st }, |mut v| {
+                let update_text = if s.update_installing {
+                    "Installing v${s.update_version}…"
+                } else if !s.update_version.is_empty() {
+                    "v${s.update_version} available"
+                } else if s.update_error.is_empty() {
+                    "Up to date · checked automatically"
+                } else {
+                    "Automatic check unavailable"
+                }
+                settings_info_row(mut v, "about_app", "Version", "v${APP_VERSION}", true)
+                settings_info_row(mut v, "about_updates", "Updates", update_text, false)
+                settings_info_row(mut v, "about_kubeconfigs", "Kubeconfigs", "${paths.len()} files", true)
+            })
+        })
+    })
+    })
+}
+
+fn settings_content(mut v: ui.View<Msg>, s: AppState, panel_w: f32, panel_h: f32) {
+    let content_w = panel_w - 212.0 - 1.0
+    let inner_w = std.f32.max(content_w - 48.0, 200.0)
+    let title = if s.settings_section == 1u64 {
+        "Appearance"
+    } else if s.settings_section == 2u64 {
+        "Shortcuts"
+    } else if s.settings_section >= 3u64 {
+        "About"
+    } else {
+        "Kubeconfigs"
+    }
+    let subtitle = if s.settings_section == 1u64 {
+        "Zoom and window preferences."
+    } else if s.settings_section == 2u64 {
+        "Keyboard shortcuts available across Plexus."
+    } else if s.settings_section >= 3u64 {
+        "Version and build details."
+    } else {
+        "Manage the files merged for kubectl and your clusters."
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(c(0x252528))
+        clip_children: true
+        pad: ui.Insets.all(24.0)
+    })
+    v.col("settings_content", ui.Box { w: .Fill, h: .Fixed { pt: panel_h }, style: st, gap: 16.0 }, |mut v| {
+        v.row("settings_content_head", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .SpaceBetween, gap: 12.0 }, |mut v| {
+            v.col("settings_titles", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                let ts = txt(mut v, 20.0, ui.FACE_SEMIBOLD, text_primary())
+                selectable_text(mut v, "settings_title", title, ts)
+                let ss = txt(mut v, 13.0, ui.FACE_REGULAR, text_muted())
+                let shown = ellipsize(mut v, subtitle, ui.Font.sized(13.0, ui.FACE_REGULAR), inner_w - 44.0)
+                v.text("settings_subtitle", shown, ss)
+            }
+            icon_click(mut v, "settings_close", "xmark", 30.0, 12.0, text_muted(), c(0x39393d), .CloseSettings, "Close settings")
+        })
+        if s.settings_section == 1u64 {
+            settings_appearance_body(mut v, s, inner_w)
+        } else if s.settings_section == 2u64 {
+            settings_shortcuts_body(mut v, inner_w)
+        } else if s.settings_section >= 3u64 {
+            settings_about_body(mut v, s, inner_w)
+        } else {
+            settings_kubeconfigs_body(mut v, s, inner_w)
+        }
+    })
+}
+
+fn settings_layer(mut v: ui.View<Msg>, s: AppState) {
+    let vp = v.vp()
+    let size = settings_panel_size(vp)
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.52)) })
+    v.stack("settings_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseSettings)
+        let scrim_st = v.style(ui.Style { bg: .Some(clear()) })
+        v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
+        v.on_click(.CloseSettings)
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }, |mut v| {
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c(0x252528))
+                border_w: 1.0
+                border: .Some(c(0x3d3d41))
+                radius: 14.0
+                clip_children: true
+                shadow_blur: 32.0
+                shadow_dy: 12.0
+                shadow_alpha: 0.46
+            })
+            v.row("panel", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: panel_st, gap: 0.0 }, |mut v| {
+                settings_sidebar(mut v, s, size.h)
+                let div_st = v.style(ui.Style { bg: .Some(c(0x343438)) })
+                v.rect("settings_divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+                settings_content(mut v, s, size.w, size.h)
+            })
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Draw
 
 fn zoom_keys(mut v: ui.View<Msg>) {
@@ -4058,8 +4611,14 @@ fn connecting_root(mut v: ui.View<Msg>, s: AppState, vp: ui.Size) {
             v.spacer("gap", .Fixed { pt: 0.0 }, .Fixed { pt: 6.0 })
             action_button(mut v, "connecting_picker", "Go to context picker", "folder", .Neutral, .GoToContextPicker)
         })
-        v.key(.Escape, ui.Mods {}, .GoToContextPicker)
-        zoom_keys(mut v)
+        if !s.settings_open {
+            v.key(.Escape, ui.Mods {}, .GoToContextPicker)
+            zoom_keys(mut v)
+        }
+        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSettings)
+        if s.settings_open {
+            settings_layer(mut v, s)
+        }
     }
 }
 
@@ -4458,6 +5017,193 @@ fn logs_follow_layer(mut v: ui.View<Msg>, s: AppState) {
     })
 }
 
+fn terminal_on_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key, repeat } => .Send(.TerminalKey { key, mods: e.mods, repeat }),
+        .KeyUp { key } => .Send(.TerminalKeyUp { key, mods: e.mods }),
+        .Mods => .Send(.TerminalMods { mods: e.mods }),
+        .Text { text } => .Send(.TerminalText { text }),
+        .Composing { text, caret } => .Send(.TerminalCompose { text, caret }),
+        .Focus => .Send(.TerminalFocus { focused: true }),
+        .Blur => .Send(.TerminalFocus { focused: false }),
+        .Down { .. } => .Send(.TerminalPointer { phase: 1u8, x: e.x, y: e.y, mods: e.mods, time_ns: e.time_ns }),
+        .Move => .Send(.TerminalPointer { phase: 2u8, x: e.x, y: e.y, mods: e.mods, time_ns: e.time_ns }),
+        .Up { .. } => .Send(.TerminalPointer { phase: 3u8, x: e.x, y: e.y, mods: e.mods, time_ns: e.time_ns }),
+        .Wheel { dx, dy, precise } => .Send(.TerminalWheel { dx, dy, precise, mods: e.mods, time_ns: e.time_ns }),
+        .Cancel => .Send(.TerminalPointer { phase: 4u8, x: e.x, y: e.y, mods: e.mods, time_ns: e.time_ns }),
+        _ => .Take
+    }
+}
+
+fn terminal_close_button(mut v: ui.View<Msg>) {
+    let id = v.scope_id().child("terminal_close")
+    let st = v.style(ui.Style {
+        bg: .Some(c(0x2c2c2f))
+        hover_bg: .Some(c(0x38383b))
+        pressed_bg: .Some(c(0x343438))
+        border_w: 1.0
+        border: .Some(c(0x45454a))
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        focus_for: id
+    })
+    v.row("terminal_close", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, style: st, align: .Center, gap: 6.0 }, |mut v| {
+        v.on_click(.CloseTerminal)
+        v.describe_click_label("Close terminal")
+        lucide_icon(mut v, "ic", "xmark", 12.0, 10.5, 1u8, ui.IconTint.Color { color: text_secondary() })
+        let ts = txt(mut v, 12.5, ui.FACE_MEDIUM, text_primary())
+        v.text("label", "Close", ts)
+    })
+}
+
+fn terminal_tab_chip(mut v: ui.View<Msg>, ix: u64, title: str, active: bool, exited: bool, exit_ok: bool, tab_w: f32) {
+    let id = v.id_at("terminal_tab", ix)
+    let bg = if active { soft_tint(c(0x303033)) } else { c(0x1f1f21) }
+    let hover = if active { soft_tint_hover(c(0x37373a)) } else { c(0x29292c) }
+    let pressed = if active { soft_tint_hover(c(0x3b3b3f)) } else { c(0x313134) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        radius: 6.0
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0 }
+        focus_for: id
+    })
+    v.row_at("terminal_tab", ix, ui.Box { w: .Fixed { pt: tab_w }, h: .Fixed { pt: 28.0 }, style: st, align: .Center, gap: 4.0 }, |mut v| {
+        v.on_click(.TerminalPickTab { ix })
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        let ink = if exited && !exit_ok { red() } else if active { text_primary() } else { text_muted() }
+        let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        let shown = ellipsize(mut v, title.clone(), font, std.f32.max(tab_w - 38.0f32, 24.0f32))
+        let title_st = v.style(ui.Style { font, color: .Some(ink) })
+        v.text("title", shown, title_st)
+        icon_click(mut v, "tab_close", "xmark", 18.0, 10.0, if active { text_muted() } else { text_dim() }, c(0x3b3b3f), .TerminalCloseTab { ix }, "Close tab")
+    })
+}
+
+fn terminal_layer(mut v: ui.View<Msg>, s: AppState, vp: ui.Size) {
+    if s.terminal is .Some(term) {
+        let layer_st = v.style(ui.Style { overlay: true, blocks_input: !term.minimized })
+        v.col("terminal_layer", ui.Box { w: .Fill, h: .Fill, justify: .End, style: layer_st, gap: 0.0 }) { mut v =>
+            let sheet_h = terminal_sheet_height(term, vp.h)
+            let panel_st = v.style(ui.Style {
+                bg: .Some(c(0x1b1b1c))
+                border_w: 1.0
+                border: .Some(c(0x3a3a3e))
+                shadow_blur: 32.0
+                shadow_dy: -10.0
+                shadow_alpha: 0.55
+                overlay: true
+                blocks_input: true
+            })
+            v.col("terminal_panel", ui.Box { w: .Fill, h: .Fixed { pt: sheet_h }, style: panel_st, gap: 0.0 }, |mut v| {
+                let head_left = if term.maximized && !term.minimized { 92.0f32 } else { 16.0f32 }
+                let head_st = v.style(ui.Style {
+                    bg: .Some(c(0x262627))
+                    pad: ui.Insets { left: head_left, top: 0.0, right: 12.0, bottom: 0.0 }
+                })
+                v.row("terminal_header", ui.Box { w: .Fill, h: .Fixed { pt: TERMINAL_HEADER_H }, style: head_st, align: .Center, gap: 8.0 }, |mut v| {
+                    lucide_icon(mut v, "terminal_icon", "terminal", 18.0, 14.0, 1u8, ui.IconTint.Color { color: blue() })
+                    let count = term.tabs.len()
+                    let controls_w = 190.0f32
+                    let tabs_avail = std.f32.max(vp.w - head_left - 18.0f32 - controls_w, 120.0f32)
+                    let gaps = 4.0f32 * std.f32.max(count.to_f32() - 1.0f32, 0.0f32)
+                    let tab_w = std.f32.clamp((tabs_avail - gaps) / std.f32.max(count.to_f32(), 1.0f32), 84.0f32, 190.0f32)
+                    v.row("terminal_tabs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }, |mut v| {
+                        for i in 0u64..count {
+                            if term.tabs.get_view(i) is .Some(tab) {
+                                terminal_tab_chip(mut v, i, tab.title.clone(), i == term.active, tab.exited, tab.exit_ok, tab_w)
+                            }
+                        }
+                    })
+                    v.row("terminal_controls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0 }, |mut v| {
+                        icon_click(mut v, "terminal_min", if term.minimized { "chevron-up" } else { "minus" }, 28.0, 12.5, text_secondary(), c(0x323234), .TerminalToggleMinimize, if term.minimized { "Restore terminal" } else { "Minimize terminal" })
+                        icon_click(mut v, "terminal_max", if term.maximized { "minimize-2" } else { "maximize-2" }, 28.0, 12.0, text_secondary(), c(0x323234), .TerminalToggleMaximize, if term.maximized { "Restore terminal height" } else { "Maximize terminal" })
+                        terminal_close_button(mut v)
+                    })
+                })
+                if !term.minimized {
+                    let pane_st = v.style(ui.Style { bg: .Some(c(0x1b1b1c)), clip_children: true })
+                    v.col("terminal_pane", ui.Box { w: .Fill, h: .Fill, style: pane_st }, |mut v| {
+                        if term.tabs.get_view(term.active) is .Some(active_tab) {
+                            ui.terminal.view_pane(active_tab.pane, mut v)
+                        }
+                    })
+                    v.on_input(terminal_on_input)
+                }
+            })
+        }
+    }
+}
+
+fn terminal_window_scale(sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    let backing: f32 = match sh.window_display() {
+        .Some(dm) => if std.f32.is_finite(dm.scale) && dm.scale > 0.0f32 { dm.scale } else { 1.0f32 }
+        .None => 1.0f32
+    }
+    let ui_s = sh.ui_scale()
+    let eff_ui = if std.f32.is_finite(ui_s) && ui_s > 0.0f32 { ui_s } else { 1.0f32 }
+    let total = backing * eff_ui
+    if std.f32.is_finite(total) && total > 0.0f32 { total } else { 1.0f32 }
+}
+
+fn terminal_apply_layout(mut s: AppState, sh: ui.Window, vp: ui.Size) needs { ui.WindowHost } {
+    let taken = std.mem.replace(mut s.terminal, .None)
+    let term = match taken {
+        .Some(x) => x
+        .None => return
+    }
+    let scale = terminal_window_scale(sh)
+    if !term.metrics_ready || (term.metrics_scale - scale).abs() > 0.001f32 {
+        let defaults = ui.terminal.CellMetrics.default_mono()
+        let sample_w = sh.measure_text("MMMMMMMMMM", TERMINAL_FONT_PT, FACE_OPENMONO, "")
+        let cell_w = if std.f32.is_finite(sample_w) && sample_w >= 20.0f32 { sample_w / 10.0f32 } else { defaults.cell_w }
+        let metrics = match sh.font_metrics(TERMINAL_FONT_PT, FACE_OPENMONO) {
+            .Some(fm) => {
+                if fm.valid() {
+                    let raw_h = fm.line_h()
+                    let cell_h = if raw_h >= 8.0f32 { raw_h * 1.12f32 } else { defaults.cell_h }
+                    ui.terminal.CellMetrics {
+                        cell_w
+                        cell_h
+                        ascent: fm.ascent
+                        descent: fm.descent
+                        pad_x: defaults.pad_x
+                        pad_y: defaults.pad_y
+                        scale_factor: scale
+                    }
+                } else {
+                    ui.terminal.CellMetrics { cell_w, scale_factor: scale, ..defaults }
+                }
+            }
+            .None => ui.terminal.CellMetrics { cell_w, scale_factor: scale, ..defaults }
+        }
+        let tabs = std.mem.replace(mut term.tabs, Vec.new<TerminalTab>())
+        while tabs.len() > 0u64 {
+            let tab = match tabs.try_remove(0u64) {
+                .Some(t) => t
+                .None => break
+            }
+            tab.pane.set_metrics(metrics, TERMINAL_FONT_PT)
+            term.tabs.push(move tab)
+        }
+        term.metrics_ready = true
+        term.metrics_scale = scale
+        term.resize_pending = true
+    }
+    if !term.minimized {
+        let sheet_h = terminal_sheet_height(term, vp.h)
+        let want_w = std.f32.max(vp.w, 10.0f32)
+        let want_h = std.f32.max(sheet_h - TERMINAL_HEADER_H, 40.0f32)
+        if (term.want_w - want_w).abs() > 0.5f32 || (term.want_h - want_h).abs() > 0.5f32 {
+            term.want_w = want_w
+            term.want_h = want_h
+            term.resize_pending = true
+        }
+    }
+    s.terminal = .Some(move term)
+}
+
 fn draw(s: AppState, mut v: ui.View<Msg>) {
     let vp = v.vp()
     if s.connecting {
@@ -4492,13 +5238,16 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
             })
         })
 
-        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
-        v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .ReloadData)
-        zoom_keys(mut v)
-        if s.find_open {
-            v.key(.Escape, ui.Mods {}, .CloseFind)
-        } else if s.details.len() > 0u64 {
-            v.key(.Escape, ui.Mods {}, .DetailBack)
+        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSettings)
+        if !s.settings_open && !terminal_drawer_captures_input(s) {
+            v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
+            v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .ReloadData)
+            zoom_keys(mut v)
+            if s.find_open {
+                v.key(.Escape, ui.Mods {}, .CloseFind)
+            } else if s.details.len() > 0u64 {
+                v.key(.Escape, ui.Mods {}, .DetailBack)
+            }
         }
         logs_scrollbar_layer(mut v, s)
         logs_follow_layer(mut v, s)
@@ -4534,6 +5283,12 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
                     confirm_layer(mut v, rname, cname, s.source is .Live)
                 }
             }
+        }
+        if s.terminal is .Some(_) {
+            terminal_layer(mut v, s, vp)
+        }
+        if s.settings_open {
+            settings_layer(mut v, s)
         }
     }
 }
@@ -4785,6 +5540,8 @@ fn enter_live(mut s: AppState, info: KubeconfigInfo, ctx_ix: u64, move snap: Liv
     s.onboarding_from_workspace = false
     s.connection_lost = false
     s.connection_error = ""
+    s.refreshing = false
+    s.refresh_manual = false
     s.cluster_menu = false
     s.selected = .None
     s.confirm_delete = false
@@ -4834,6 +5591,58 @@ fn set_cluster_connected(mut s: AppState, ix: u64, connected: bool) {
     let _ = try { s.clusters.insert(ix, move c)?; true } catch { NotFound {} => false }
 }
 
+fn active_kubeconfig_paths(s: AppState) -> Vec<str> {
+    if !s.kubeconfig_paths.is_empty() {
+        return normalize_kubeconfig_paths(s.kubeconfig_paths.clone())
+    }
+    if s.kubeconfig_path.is_empty() {
+        return []
+    }
+    split_kubeconfig_env(s.kubeconfig_path.clone())
+}
+
+fn context_ix_by_name(contexts: Vec<KubeContext>, name: str) -> Option<u64> {
+    if name.is_empty() {
+        return .None
+    }
+    let i = 0u64
+    while i < contexts.len() {
+        if contexts[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn active_context_name(s: AppState) -> str {
+    if s.cluster_ix < s.contexts.len() {
+        return s.contexts[s.cluster_ix].name.clone()
+    }
+    if s.selected_context < s.contexts.len() {
+        return s.contexts[s.selected_context].name.clone()
+    }
+    ""
+}
+
+fn kubeconfig_dialog_dir(s: AppState) -> str needs { std.sys.Fs, std.sys.Env } {
+    let kube_dir = default_kubeconfig_dir()
+    let start_dir = if std.sys.Fs.exists(kube_dir) catch { std.sys.IoError { .. } => false } {
+        kube_dir
+    } else {
+        let h = home_dir()
+        if h.is_empty() { "." } else { h }
+    }
+    let paths = active_kubeconfig_paths(s)
+    if paths.len() > 0u64 {
+        let parent = std.path.parent(paths[0u64]) catch { NotFound {} => start_dir.clone() }
+        if std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false } {
+            start_dir = parent
+        }
+    }
+    start_dir
+}
+
 fn boot_state() -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let s = blank_state()
     let prefs = load_persisted_settings()
@@ -4841,28 +5650,31 @@ fn boot_state() -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, st
     s.window_w = prefs.window_w
     s.window_h = prefs.window_h
     s.col_widths = prefs.col_widths.clone()
-    if prefs.kubeconfig.is_empty() {
+    let paths = normalize_kubeconfig_paths(prefs.kubeconfigs.clone())
+    if paths.is_empty() {
         return s
     }
     let settings = prefs
     let program = kubectl_program()
-    let path = settings.kubeconfig.clone()
-    let info = match load_kubeconfig(program.clone(), path.clone()) {
+    let value = kubeconfig_env_value(paths.clone())
+    let info = match load_kubeconfigs(program.clone(), paths.clone()) {
         .Ok(i) => i,
         .Err(err) => {
-            s.kubeconfig_path = path
+            s.kubeconfig_paths = paths.clone()
+            s.kubeconfig_path = value.clone()
             s.onboarding_error = "Couldn't load the saved kubeconfig. ${err}"
             return s
         }
     }
     let sel = context_index(info.contexts, settings.context)
     let ctx = info.contexts[sel].clone()
-    s.kubeconfig_path = path.clone()
+    s.kubeconfig_paths = paths.clone()
+    s.kubeconfig_path = value.clone()
     s.contexts = info.contexts
     s.selected_context = sel
     s.onboarding_step = 1u64
     let id = next_live_job_id(mut s)
-    match spawn_snapshot_job(program, path, ctx.name.clone(), id) {
+    match spawn_snapshot_job(program, value, ctx.name.clone(), id) {
         .Ok(_) => {
             s.connecting = true
             s.connecting_job = id
@@ -4877,6 +5689,17 @@ fn boot_state() -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, st
     s
 }
 
+fn boot_demo_state() -> AppState needs { std.sys.Fs, std.sys.Env } {
+    let s = initial_state()
+    let prefs = load_persisted_settings()
+    s.ui_scale_milli = prefs.zoom_milli
+    s.window_w = prefs.window_w
+    s.window_h = prefs.window_h
+    s.col_widths = prefs.col_widths.clone()
+    s.kubeconfig_paths = normalize_kubeconfig_paths(prefs.kubeconfigs.clone())
+    s
+}
+
 fn onboarding_pick_failed(mut s: AppState, from_workspace: bool, message: str) {
     s.mode = .Onboarding
     s.onboarding_from_workspace = from_workspace
@@ -4886,26 +5709,14 @@ fn onboarding_pick_failed(mut s: AppState, from_workspace: bool, message: str) {
 }
 
 fn choose_kubeconfig(mut s: AppState, program: str, from_workspace: bool) needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let kube_dir = default_kubeconfig_dir()
-    let start_dir = if std.sys.Fs.exists(kube_dir) catch { std.sys.IoError { .. } => false } {
-        kube_dir
-    } else {
-        let h = home_dir()
-        if h.is_empty() { "." } else { h }
-    }
-    if !s.kubeconfig_path.is_empty() {
-        let parent = std.path.parent(s.kubeconfig_path) catch { NotFound {} => start_dir.clone() }
-        if std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false } {
-            start_dir = parent
-        }
-    }
+    let start_dir = kubeconfig_dialog_dir(s)
     let opts = ui.desktop.OpenFileOptions {
-        title: .Some("Choose a kubeconfig")
+        title: .Some("Choose kubeconfig")
         prompt: .Some("Choose")
         directory: .Some(start_dir)
         can_choose_files: true
         can_choose_directories: false
-        allows_multiple: false
+        allows_multiple: true
         allowed_extensions: []
     }
     if from_workspace && !s.onboarding_from_workspace {
@@ -4931,18 +5742,20 @@ fn choose_kubeconfig(mut s: AppState, program: str, from_workspace: bool) needs 
             return
         }
     }
-    let paths = match picked {
+    let picked_paths = match picked {
         .Some(p) => p,
         .None => return
     }
+    let paths = normalize_kubeconfig_paths(picked_paths)
     if paths.is_empty() {
         return
     }
-    let path = paths[0].clone()
-    match load_kubeconfig(program, path) {
+    let value = kubeconfig_env_value(paths.clone())
+    match load_kubeconfigs(program, paths.clone()) {
         .Ok(info) => {
             let sel = context_index(info.contexts, info.current)
-            s.kubeconfig_path = path
+            s.kubeconfig_paths = paths.clone()
+            s.kubeconfig_path = value.clone()
             s.contexts = info.contexts
             s.selected_context = sel
             s.onboarding_step = 1u64
@@ -4955,7 +5768,8 @@ fn choose_kubeconfig(mut s: AppState, program: str, from_workspace: bool) needs 
         }
         .Err(err) => {
             if !from_workspace {
-                s.kubeconfig_path = path
+                s.kubeconfig_paths = paths.clone()
+                s.kubeconfig_path = value.clone()
                 s.contexts.clear()
             }
             s.selected_context = 0u64
@@ -4968,14 +5782,202 @@ fn choose_kubeconfig(mut s: AppState, program: str, from_workspace: bool) needs 
     }
 }
 
-fn cancel_live_poll_timer(mut s: AppState) {
-    s.poll_gen += 1u64
+/// Validates and loads a new kubeconfig file list, saves it, and updates the active
+/// session. Live workspaces restart their watch and schedule a snapshot resync.
+fn apply_kubeconfig_paths(mut s: AppState, paths: Vec<str>, program: str, mut cmds: ui.Cmds<Msg>) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let next = normalize_kubeconfig_paths(paths)
+    if next.is_empty() {
+        return .Err("Add at least one kubeconfig file.")
+    }
+    let info = load_kubeconfigs(program, next.clone())?
+    let value = kubeconfig_env_value(next.clone())
+    let live_ws = s.mode is .Workspace && s.source is .Live
+    if live_ws {
+        let prev_ctx = active_context_name(s)
+        if context_ix_by_name(info.contexts.clone(), prev_ctx.clone()) is .Some(ix) {
+            save_settings_list(next.clone(), prev_ctx.clone(), s.ui_scale_milli)?
+            s.kubeconfig_paths = next.clone()
+            s.kubeconfig_path = value.clone()
+            s.contexts = info.contexts.clone()
+            s.selected_context = ix
+            let version = if s.live_summary is .Some(sum) {
+                sum.version.clone()
+            } else if s.cluster_ix < s.clusters.len() {
+                s.clusters[s.cluster_ix].version.clone()
+            } else {
+                ""
+            }
+            let nodes = if s.live_summary is .Some(sum) {
+                sum.nodes_total
+            } else if s.cluster_ix < s.clusters.len() {
+                s.clusters[s.cluster_ix].nodes
+            } else {
+                0u64
+            }
+            s.clusters = clusters_from_contexts(info, prev_ctx.clone(), version, nodes)
+            s.cluster_ix = ix
+            s.settings_error = ""
+            stop_live_watch(mut s)
+            start_live_watch(mut s, mut cmds)
+            begin_poll_snapshot_job(mut s, mut cmds)
+        } else {
+            save_settings_list(next.clone(), "", s.ui_scale_milli)?
+            let sel = context_index(info.contexts, info.current.clone())
+            s.kubeconfig_paths = next.clone()
+            s.kubeconfig_path = value.clone()
+            s.contexts = info.contexts.clone()
+            s.selected_context = sel
+            stop_live_logs(mut s)
+            stop_live_watch(mut s)
+            s.poll_job = 0u64
+            s.poll_started_ns = 0u64
+            s.connecting = false
+            s.connecting_job = 0u64
+            s.refreshing = false
+            s.refresh_manual = false
+            s.mode = .Onboarding
+            s.onboarding_from_workspace = false
+            s.onboarding_step = 1u64
+            s.onboarding_error = "The active context ${prev_ctx} is no longer provided by the selected kubeconfig files. Choose a context to continue."
+            s.cluster_menu = false
+            s.settings_open = false
+            s.settings_error = ""
+            s.selected = .None
+            s.confirm_delete = false
+            s.pod_menu = .None
+            s.detail_menu = false
+        }
+        return .Ok(())
+    }
+    // Onboarding and demo: update the saved kubeconfig list and merged contexts without
+    // touching a live watch.
+    let keep_ctx = if s.mode is .Onboarding {
+        if s.selected_context < s.contexts.len() { s.contexts[s.selected_context].name.clone() } else { "" }
+    } else {
+        ""
+    }
+    let sel = if context_ix_by_name(info.contexts.clone(), keep_ctx) is .Some(ix) {
+        ix
+    } else {
+        context_index(info.contexts, info.current.clone())
+    }
+    let selected_name = if sel < info.contexts.len() { info.contexts[sel].name.clone() } else { "" }
+    if s.mode is .Onboarding {
+        save_settings_list(next.clone(), selected_name.clone(), s.ui_scale_milli)?
+        s.onboarding_step = 1u64
+        s.onboarding_error = ""
+        s.kubeconfig_path = value.clone()
+    } else {
+        save_settings_list(next.clone(), "", s.ui_scale_milli)?
+        s.kubeconfig_path = ""
+    }
+    s.kubeconfig_paths = next.clone()
+    s.contexts = info.contexts.clone()
+    s.selected_context = sel
+    s.settings_error = ""
+    .Ok(())
 }
 
-fn restart_live_poll_timer(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
-    s.poll_gen += 1u64
-    let gen = s.poll_gen
-    cmds.after(std.time.millis(LIVE_POLL_MS), .LivePollTick { gen })
+fn settings_add_kubeconfig(mut s: AppState, program: str, mut cmds: ui.Cmds<Msg>) needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let start_dir = kubeconfig_dialog_dir(s)
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Add kubeconfigs")
+        prompt: .Some("Add")
+        directory: .Some(start_dir)
+        can_choose_files: true
+        can_choose_directories: false
+        allows_multiple: true
+        allowed_extensions: []
+    }
+    let picked = ui.desktop.open_files(opts) catch {
+        ui.desktop.Error.Unsupported => {
+            s.settings_error = "File dialogs aren't supported in this environment."
+            return
+        }
+        ui.desktop.Error.InvalidUrl { message } => {
+            s.settings_error = message
+            return
+        }
+        ui.desktop.Error.InvalidInput { message } => {
+            s.settings_error = message
+            return
+        }
+        ui.desktop.Error.Failed { message } => {
+            s.settings_error = if message.is_empty() { "Couldn't open the file picker." } else { message }
+            return
+        }
+    }
+    let picked_paths = match picked {
+        .Some(p) => p,
+        .None => return
+    }
+    let next = active_kubeconfig_paths(s)
+    let before = next.len()
+    for i in 0..picked_paths.len() {
+        let p = picked_paths[i].trim()
+        if !p.is_empty() && !next.contains(p) {
+            next.push(p.clone())
+        }
+    }
+    if next.len() == before {
+        return
+    }
+    match apply_kubeconfig_paths(mut s, next, program, mut cmds) {
+        .Ok(_) => { s.settings_error = "" }
+        .Err(err) => { s.settings_error = err }
+    }
+}
+
+fn settings_remove_kubeconfig(mut s: AppState, ix: u64, program: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let current_paths = active_kubeconfig_paths(s)
+    if ix >= current_paths.len() {
+        return
+    }
+    let next = remove_kubeconfig_path(current_paths, ix)
+    if next.is_empty() {
+        match save_settings_list(Vec.new(), "", s.ui_scale_milli) {
+            .Ok(_) => {}
+            .Err(err) => {
+                s.settings_error = err
+                return
+            }
+        }
+        s.kubeconfig_paths.clear()
+        s.kubeconfig_path = ""
+        s.contexts.clear()
+        s.selected_context = 0u64
+        s.settings_error = ""
+        if s.mode is .Workspace && s.source is .Live {
+            stop_live_logs(mut s)
+            stop_live_watch(mut s)
+            s.poll_job = 0u64
+            s.poll_started_ns = 0u64
+            s.connecting = false
+            s.connecting_job = 0u64
+            s.refreshing = false
+            s.refresh_manual = false
+            s.mode = .Onboarding
+            s.onboarding_from_workspace = false
+            s.onboarding_step = 0u64
+            s.onboarding_error = ""
+            s.cluster_menu = false
+            s.settings_open = false
+            s.selected = .None
+            s.confirm_delete = false
+            s.pod_menu = .None
+            s.detail_menu = false
+        } else if s.mode is .Onboarding {
+            s.onboarding_step = 0u64
+            s.onboarding_error = ""
+            s.onboarding_from_workspace = false
+            s.cluster_menu = false
+        }
+        return
+    }
+    match apply_kubeconfig_paths(mut s, next, program, mut cmds) {
+        .Ok(_) => { s.settings_error = "" }
+        .Err(err) => { s.settings_error = err }
+    }
 }
 
 fn mark_connection_lost(mut s: AppState, err: str) {
@@ -4986,26 +5988,66 @@ fn mark_connection_lost(mut s: AppState, err: str) {
     }
 }
 
-fn begin_poll_snapshot_job(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if s.poll_job != 0u64 || s.pending_actions.len() > 0u64 || s.connecting || !(s.mode is .Workspace) || !(s.source is .Live) {
-        return
-    }
+fn start_snapshot_job(mut s: AppState, mut cmds: ui.Cmds<Msg>) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let ctx = match s.contexts.get_cloned(s.cluster_ix) {
         .Some(c) => c,
-        .None => return
+        .None => return .Err("Cluster context is no longer available."),
     }
     let program = kubectl_program()
     let kc = s.kubeconfig_path.clone()
     let id = next_live_job_id(mut s)
-    match spawn_snapshot_job_timeout(program, kc, ctx.name, id, "5s") {
+    match spawn_snapshot_job_timeout(program, kc, ctx.name.clone(), id, "5s") {
         .Ok(_) => {
             s.poll_job = id
             s.poll_started_ns = std.sys.Clock.now()
             s.poll_context = ctx.name
             cmds.after(std.time.millis(LIVE_POLL_POLL_MS), .PollSnapshot { id })
+            .Ok(())
         }
+        .Err(err) => .Err(err)
+    }
+}
+
+fn begin_poll_snapshot_job(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.poll_job != 0u64 || s.pending_actions.len() > 0u64 || s.connecting || !(s.mode is .Workspace) || !(s.source is .Live) {
+        return
+    }
+    match start_snapshot_job(mut s, mut cmds) {
+        .Ok(_) => {}
         .Err(err) => {
             mark_connection_lost(mut s, err)
+        }
+    }
+}
+
+/// Starts (or queues behind a pending action) a detached snapshot refresh. Manual refreshes
+/// show completion/error notices; post-action refreshes stay quiet unless the cluster drops.
+fn request_snapshot_refresh(mut s: AppState, mut cmds: ui.Cmds<Msg>, manual: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.connecting || !(s.mode is .Workspace) || !(s.source is .Live) {
+        return
+    }
+    if manual {
+        s.refresh_manual = true
+        s.cluster_menu = false
+    }
+    s.refreshing = true
+    if s.pending_actions.len() > 0u64 {
+        return
+    }
+    // Supersede any periodic poll in flight with a fresh snapshot job.
+    s.poll_job = 0u64
+    s.poll_started_ns = 0u64
+    match start_snapshot_job(mut s, mut cmds) {
+        .Ok(_) => {}
+        .Err(err) => {
+            let ctx_name = if s.cluster_ix < s.clusters.len() { s.clusters[s.cluster_ix].name.clone() } else { "" }
+            let was_manual = s.refresh_manual
+            s.refreshing = false
+            s.refresh_manual = false
+            mark_connection_lost(mut s, err.clone())
+            if was_manual {
+                show_notice(mut s, "Couldn't refresh ${ctx_name}. ${err}", .Danger, mut cmds)
+            }
         }
     }
 }
@@ -5112,9 +6154,14 @@ fn poll_snapshot_refresh(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs
     if !snapshot_job_ready(id) {
         if s.poll_job == id && live_poll_timed_out(s.poll_started_ns, std.sys.Clock.now()) {
             let ctx_name = if s.cluster_ix < s.clusters.len() { s.clusters[s.cluster_ix].name.clone() } else { "" }
+            let was_manual = s.refresh_manual
             let first_loss = !s.connection_lost
+            s.refreshing = false
+            s.refresh_manual = false
             mark_connection_lost(mut s, "Request timed out waiting for the cluster.")
-            if first_loss {
+            if was_manual {
+                show_notice(mut s, "Couldn't refresh ${ctx_name}. Request timed out.", .Danger, mut cmds)
+            } else if first_loss {
                 show_notice(mut s, "Disconnected from ${ctx_name}: request timed out. Retrying every 5s…", .Danger, mut cmds)
             }
             s.poll_job = 0u64
@@ -5122,6 +6169,9 @@ fn poll_snapshot_refresh(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs
             // Keep draining this abandoned job for cleanup, and start a fresh retry right away.
             cmds.after(std.time.millis(LIVE_POLL_POLL_MS), .PollSnapshot { id })
             begin_poll_snapshot_job(mut s, mut cmds)
+            if s.poll_job == 0u64 {
+                cmds.after(std.time.millis(WATCH_RETRY_MS), .WatchRetry { gen: s.watch_gen })
+            }
             return
         }
         cmds.after(std.time.millis(LIVE_POLL_POLL_MS), .PollSnapshot { id })
@@ -5136,11 +6186,16 @@ fn poll_snapshot_refresh(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs
     remove_snapshot_job(id)
     s.poll_job = 0u64
     s.poll_started_ns = 0u64
+    let was_manual = s.refresh_manual
     if s.connecting || !(s.mode is .Workspace) || !(s.source is .Live) {
+        s.refreshing = false
+        s.refresh_manual = false
         return
     }
     let ctx_name = if s.cluster_ix < s.clusters.len() { s.clusters[s.cluster_ix].name.clone() } else { "" }
     if ctx_name != s.poll_context {
+        s.refreshing = false
+        s.refresh_manual = false
         return
     }
     match result {
@@ -5148,33 +6203,101 @@ fn poll_snapshot_refresh(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs
             if s.pending_actions.len() > 0u64 {
                 return
             }
+            s.refreshing = false
+            s.refresh_manual = false
             let was_lost = s.connection_lost
             apply_poll_snapshot(mut s, move snap)
             s.connection_lost = false
             s.connection_error = ""
-            if was_lost {
-                show_notice(mut s, "Reconnected to ${ctx_name}.", .Ok, mut cmds)
+            if was_manual {
+                let count = s.resources.len()
+                show_notice(mut s, "Refreshed ${ctx_name} · ${count} resources.", .Info, mut cmds)
+                reload_detail_after_refresh(mut s, mut cmds)
+            } else {
+                if was_lost {
+                    show_notice(mut s, "Reconnected to ${ctx_name}.", .Ok, mut cmds)
+                }
+                live_refresh_detail_quiet(mut s, mut cmds)
             }
-            live_refresh_detail_quiet(mut s, mut cmds)
         }
         .Err(err) => {
+            s.refreshing = false
+            s.refresh_manual = false
             let first_loss = !s.connection_lost
             mark_connection_lost(mut s, err.clone())
-            if first_loss {
+            if was_manual {
+                show_notice(mut s, "Couldn't refresh ${ctx_name}. ${err}", .Danger, mut cmds)
+            } else if first_loss {
                 show_notice(mut s, "Disconnected from ${ctx_name}: ${err}", .Danger, mut cmds)
+            }
+            cmds.after(std.time.millis(WATCH_RETRY_MS), .WatchRetry { gen: s.watch_gen })
+        }
+    }
+}
+
+fn stop_live_watch(mut s: AppState) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    s.watch_gen += 1u64
+    if s.watch_job != 0u64 {
+        stop_watch_stream(s.watch_job, s.watch_pid)
+    }
+    s.watch_job = 0u64
+    s.watch_pid = 0u32
+    s.watch_context = ""
+    s.watch_offset = 0u64
+}
+
+fn start_live_watch(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    stop_live_watch(mut s)
+    if s.connecting || !(s.mode is .Workspace) || !(s.source is .Live) {
+        return
+    }
+    let ctx = match s.contexts.get_cloned(s.cluster_ix) {
+        .Some(c) => c,
+        .None => return
+    }
+    let program = kubectl_program()
+    let kc = s.kubeconfig_path.clone()
+    let id = next_live_job_id(mut s)
+    match spawn_watch_stream(program, kc, ctx.name.clone(), id) {
+        .Ok(pid) => {
+            s.watch_job = id
+            s.watch_pid = pid
+            s.watch_context = ctx.name
+            s.watch_offset = 0u64
+            s.watch_gen += 1u64
+            let gen = s.watch_gen
+            cmds.after(std.time.millis(WATCH_TICK_MS), .WatchTick { gen })
+        }
+        .Err(err) => {
+            mark_connection_lost(mut s, err)
+            cmds.after(std.time.millis(WATCH_RETRY_MS), .WatchRetry { gen: s.watch_gen })
+        }
+    }
+}
+
+fn poll_live_watch(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.watch_job == 0u64 || s.connecting || !(s.mode is .Workspace) || !(s.source is .Live) {
+        return
+    }
+    let size = watch_stream_size(s.watch_job)
+    if size > s.watch_offset && s.poll_job == 0u64 && s.pending_actions.len() == 0u64 {
+        s.watch_offset = size
+        match start_snapshot_job(mut s, mut cmds) {
+            .Ok(_) => {}
+            .Err(err) => {
+                mark_connection_lost(mut s, err)
+                cmds.after(std.time.millis(WATCH_RETRY_MS), .WatchRetry { gen: s.watch_gen })
             }
         }
     }
 }
 
-fn start_live_watch(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
-    restart_live_poll_timer(mut s, mut cmds)
-}
-
 fn start_snapshot_connect(mut s: AppState, mut cmds: ui.Cmds<Msg>, origin: u8, ctx_ix: u64, ctx_name: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     stop_live_logs(mut s)
-    cancel_live_poll_timer(mut s)
+    stop_live_watch(mut s)
     s.poll_job = 0u64
+    s.refreshing = false
+    s.refresh_manual = false
     s.connection_lost = false
     s.connection_error = ""
     let program = kubectl_program()
@@ -5212,33 +6335,6 @@ fn connect_from_onboarding(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.
     start_snapshot_connect(mut s, mut cmds, 1u8, idx, ctx_name)
 }
 
-fn refresh_live(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    let idx = s.cluster_ix
-    let program = kubectl_program()
-    let kc = s.kubeconfig_path.clone()
-    let ctx = match s.contexts.get_cloned(idx) {
-        .Some(c) => c,
-        .None => {
-            show_notice(mut s, "Cluster context is no longer available.", .Danger, mut cmds)
-            return
-        }
-    }
-    let ctx_name = ctx.name.clone()
-    match fetch_live_snapshot(program, kc, ctx, std.time.wall_ns()) {
-        .Ok(snap) => {
-            let count = snap.resources.len()
-            let info = KubeconfigInfo { contexts: s.contexts.clone(), current: ctx_name.clone() }
-            enter_live(mut s, info, idx, move snap, false)
-            reload_detail_after_refresh(mut s, mut cmds)
-            show_notice(mut s, "Refreshed ${ctx_name} · ${count} resources.", .Info, mut cmds)
-        }
-        .Err(err) => {
-            mark_connection_lost(mut s, err.clone())
-            show_notice(mut s, "Couldn't refresh ${ctx_name}. ${err}", .Danger, mut cmds)
-        }
-    }
-}
-
 fn switch_live_context(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if ix >= s.clusters.len() || ix >= s.contexts.len() {
         s.cluster_menu = false
@@ -5273,14 +6369,13 @@ fn poll_snapshot_job(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs { s
     let origin = s.connecting_origin
     let ctx_ix = s.connecting_ctx_ix
     let ctx_name = s.connecting_context.clone()
-    let kc = s.kubeconfig_path.clone()
     match result {
         .Ok(snap) => {
             let info = KubeconfigInfo { contexts: s.contexts.clone(), current: ctx_name.clone() }
             enter_live(mut s, info, ctx_ix, move snap, true)
             start_live_watch(mut s, mut cmds)
             if origin == 1u8 {
-                let saved = save_settings(kc, ctx_name.clone(), s.ui_scale_milli)
+                let saved = save_settings_list(active_kubeconfig_paths(s), ctx_name.clone(), s.ui_scale_milli)
                 let message = if saved.is_ok() {
                     "Connected to ${ctx_name}."
                 } else {
@@ -5288,7 +6383,7 @@ fn poll_snapshot_job(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs { s
                 }
                 show_notice(mut s, message, .Ok, mut cmds)
             } else if origin == 2u8 {
-                let saved = save_settings(kc, ctx_name.clone(), s.ui_scale_milli)
+                let saved = save_settings_list(active_kubeconfig_paths(s), ctx_name.clone(), s.ui_scale_milli)
                 let message = if saved.is_ok() {
                     "Switched to ${ctx_name}."
                 } else {
@@ -5360,27 +6455,25 @@ fn start_live_action(mut s: AppState, mut cmds: ui.Cmds<Msg>, op: u8, r: Resourc
 fn finish_pending_action(mut s: AppState, ix: u64, res: LiveJobResult, program: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let action = s.pending_actions.remove(ix) catch { NotFound {} => return }
     remove_live_job(action.id)
+    let needs_refresh = res.code1 == 0u64 || action.op == 1u8
     if res.code1 == 0u64 {
         if action.op == 1u8 {
             show_notice(mut s, "Deleted ${action.name}.", .Danger, mut cmds)
         } else {
             show_notice(mut s, "Restarted ${action.name}.", .Ok, mut cmds)
         }
-        // Pull fresh inventory in the background so the accepted action is reflected.
-        s.poll_job = 0u64
-        s.poll_started_ns = 0u64
-        begin_poll_snapshot_job(mut s, mut cmds)
     } else {
         let err = live_job_error(program, res.code1, res.err, res.out)
         if action.op == 1u8 {
             show_notice(mut s, "Couldn't delete ${action.name}. ${err}", .Danger, mut cmds)
-            // Re-pull the cluster to restore the item if the delete failed.
-            s.poll_job = 0u64
-            s.poll_started_ns = 0u64
-            begin_poll_snapshot_job(mut s, mut cmds)
         } else {
             show_notice(mut s, "Couldn't restart ${action.name}. ${err}", .Danger, mut cmds)
         }
+    }
+    // Pull fresh inventory in the background so the accepted action is reflected without
+    // blocking the window. Queued refreshes start when the last pending action finishes.
+    if needs_refresh || s.refreshing {
+        request_snapshot_refresh(mut s, mut cmds, false)
     }
 }
 
@@ -5669,6 +6762,7 @@ fn reset_live_log_stream(mut s: AppState) needs { std.sys.Process, std.sys.Fs, s
     s.log_stream_offset = 0u64
     s.log_stream_sync = false
     s.log_stream_sync_buf.clear()
+    s.log_stream_since_time = ""
     s.log_stream_retry_ns = 0u64
     s.log_stream_backoff_ms = LOG_STREAM_RETRY_MS
     s.log_stream_started_ns = 0u64
@@ -5685,6 +6779,14 @@ fn schedule_log_retry(mut s: AppState, now: u64) {
     s.log_stream_retry_ns = now + wait * 1_000_000u64
     let next = wait * 2u64
     s.log_stream_backoff_ms = if next > LOG_STREAM_RETRY_MAX_MS { LOG_STREAM_RETRY_MAX_MS } else { next }
+}
+
+fn log_stream_args_for(d: DetailView, since_time: str) -> Vec<str> {
+    if since_time.is_empty() {
+        logs_stream_args(d.kind.clone(), d.name.clone(), d.ns.clone(), d.selector.clone(), d.log_pod.clone(), LOG_STREAM_TAIL)
+    } else {
+        logs_resume_stream_args(d.kind.clone(), d.name.clone(), d.ns.clone(), d.selector.clone(), d.log_pod.clone(), since_time)
+    }
 }
 
 fn sync_live_log_stream(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -5727,7 +6829,7 @@ fn sync_live_log_stream(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys
         }
         let program = kubectl_program()
         let kc = s.kubeconfig_path.clone()
-        let args = logs_stream_args(d.kind.clone(), d.name.clone(), d.ns.clone(), d.selector.clone(), d.log_pod.clone(), LOG_STREAM_TAIL)
+        let args = log_stream_args_for(d.clone(), s.log_stream_since_time.clone())
         let id = next_live_job_id(mut s)
         match spawn_log_stream(program.clone(), kc, ctx.name.clone(), id, args) {
             .Ok(pid) => {
@@ -5765,10 +6867,21 @@ fn sync_live_log_stream(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys
     let changed = false
     let appended = 0u64
     if !lines.is_empty() {
+        // Keep the timestamp cursor for `--since-time` reconnects, and strip the timestamp
+        // token from the stored/displayed line so the Logs view stays unchanged.
+        let clean_lines: Vec<str> = []
+        for i in 0..lines.len() {
+            let raw = lines[i].clone()
+            let ts = log_line_timestamp(raw.clone())
+            if !ts.is_empty() {
+                s.log_stream_since_time = latest_log_timestamp(s.log_stream_since_time.clone(), ts)
+            }
+            clean_lines.push(strip_log_timestamp(raw))
+        }
         let emitted: Vec<str> = []
         if s.log_stream_sync {
-            for i in 0..lines.len() {
-                s.log_stream_sync_buf.push(lines[i].clone())
+            for i in 0..clean_lines.len() {
+                s.log_stream_sync_buf.push(clean_lines[i].clone())
             }
             let (waiting, drop) = log_stream_overlap(next_d.logs, s.log_stream_sync_buf)
             if !waiting {
@@ -5781,8 +6894,8 @@ fn sync_live_log_stream(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys
                 s.log_stream_sync = false
             }
         } else {
-            for i in 0..lines.len() {
-                emitted.push(lines[i].clone())
+            for i in 0..clean_lines.len() {
+                emitted.push(clean_lines[i].clone())
             }
         }
         if !emitted.is_empty() {
@@ -5790,14 +6903,7 @@ fn sync_live_log_stream(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys
             for i in 0..emitted.len() {
                 next_d.logs.push(emitted[i].clone())
             }
-            let new_len = next_d.logs.len()
-            let full_reset = false
-            if new_len > LOG_STREAM_MAX_LINES && next_d.sel_anchor == std.u64.MAX && !s.logs_drag_active {
-                let extra = new_len - LOG_STREAM_MAX_LINES
-                next_d.logs = next_d.logs.slice(extra, new_len)
-                full_reset = true
-            }
-            if !full_reset && s.logs_layout_valid && !s.logs_layout_dirty {
+            if s.logs_layout_valid && !s.logs_layout_dirty {
                 append_log_layout_rows(mut s, next_d.clone(), old_len, next_d.logs.len())
             } else {
                 s.logs_layout_dirty = true
@@ -6047,7 +7153,608 @@ fn reload_detail_after_refresh(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { 
     }
 }
 
-fn open_pod_shell(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn terminal_pane_id() -> ui.Id {
+    ui.key("root").child("terminal_layer").child("terminal_panel").child("terminal_pane")
+}
+
+fn terminal_sheet_height(term: TerminalUi, vp_h: f32) -> f32 {
+    if term.minimized {
+        TERMINAL_HEADER_H
+    } else if term.maximized {
+        std.f32.max(vp_h, 120.0f32)
+    } else {
+        std.f32.max(vp_h / 3.0f32, 160.0f32)
+    }
+}
+
+fn terminal_drawer_captures_input(s: AppState) -> bool {
+    if s.terminal is .Some(term) { !term.minimized } else { false }
+}
+
+fn terminal_close_session_handle(handle: u64) needs { pty.PtySys, std.os.Libc } {
+    if handle == 0u64 {
+        return
+    }
+    match std.hot.try_box_into_inner<ui.terminal.LocalSession>(handle) {
+        .Some(session) => {
+            let _ = ui.terminal.LocalSession.kill_and_close(move session)
+            ()
+        }
+        .None => {}
+    }
+}
+
+fn terminal_close_all_tabs(mut term: TerminalUi) needs { pty.PtySys, std.os.Libc } {
+    let tabs = std.mem.replace(mut term.tabs, Vec.new<TerminalTab>())
+    for tab in move tabs {
+        terminal_close_session_handle(tab.session_handle)
+    }
+}
+
+fn terminal_close(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { pty.PtySys, std.os.Libc } {
+    s.terminal_tick_gen += 1u64
+    s.terminal_dirty = true
+    match std.mem.replace(mut s.terminal, .None) {
+        .Some(term) => {
+            terminal_close_all_tabs(mut term)
+        }
+        .None => {}
+    }
+    cmds.focus(ui.Id.none())
+}
+
+fn terminal_cleanup(mut s: AppState) needs { pty.PtySys, std.os.Libc } {
+    match std.mem.replace(mut s.terminal, .None) {
+        .Some(term) => {
+            terminal_close_all_tabs(mut term)
+        }
+        .None => {}
+    }
+    s.terminal_tick_gen += 1u64
+}
+
+fn terminal_close_tab(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) needs { pty.PtySys, std.os.Libc } {
+    let taken = std.mem.replace(mut s.terminal, .None)
+    let term = match taken {
+        .Some(x) => x
+        .None => return
+    }
+    if ix >= term.tabs.len() {
+        s.terminal = .Some(move term)
+        return
+    }
+    let removed = match term.tabs.try_remove(ix) {
+        .Some(tab) => tab
+        .None => {
+            s.terminal = .Some(move term)
+            return
+        }
+    }
+    terminal_close_session_handle(removed.session_handle)
+    s.terminal_dirty = true
+    if term.tabs.is_empty() {
+        s.terminal_tick_gen += 1u64
+        cmds.focus(ui.Id.none())
+        return
+    }
+    if term.active > ix {
+        term.active -= 1u64
+    }
+    if term.active >= term.tabs.len() {
+        term.active = term.tabs.len() - 1u64
+    }
+    term.resize_pending = true
+    let was_minimized = term.minimized
+    s.terminal = .Some(move term)
+    if !was_minimized {
+        cmds.focus(terminal_pane_id())
+    }
+}
+
+fn terminal_select_tab(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) {
+    let taken = std.mem.replace(mut s.terminal, .None)
+    let term = match taken {
+        .Some(x) => x
+        .None => return
+    }
+    if ix >= term.tabs.len() {
+        s.terminal = .Some(move term)
+        return
+    }
+    let was_minimized = term.minimized
+    term.active = ix
+    term.minimized = false
+    term.resize_pending = true
+    s.terminal = .Some(move term)
+    s.terminal_dirty = true
+    cmds.focus(terminal_pane_id())
+    if was_minimized {
+        terminal_kick_tick(mut s, mut cmds)
+    }
+}
+
+fn terminal_toggle_minimize(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    let taken = std.mem.replace(mut s.terminal, .None)
+    let term = match taken {
+        .Some(x) => x
+        .None => return
+    }
+    term.minimized = !term.minimized
+    let now_minimized = term.minimized
+    if !term.minimized {
+        term.resize_pending = true
+    }
+    s.terminal = .Some(move term)
+    s.terminal_dirty = true
+    if now_minimized {
+        cmds.focus(ui.Id.none())
+    } else {
+        cmds.focus(terminal_pane_id())
+        terminal_kick_tick(mut s, mut cmds)
+    }
+}
+
+fn terminal_toggle_maximize(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    let taken = std.mem.replace(mut s.terminal, .None)
+    let term = match taken {
+        .Some(x) => x
+        .None => return
+    }
+    let was_minimized = term.minimized
+    term.maximized = !term.maximized
+    term.minimized = false
+    term.resize_pending = true
+    s.terminal = .Some(move term)
+    s.terminal_dirty = true
+    cmds.focus(terminal_pane_id())
+    if was_minimized {
+        terminal_kick_tick(mut s, mut cmds)
+    }
+}
+
+fn terminal_dark_theme() -> ui.terminal.Theme {
+    let base = ui.terminal.Theme.dark()
+    let bg = vt.Rgb.new(27u8, 27u8, 28u8)
+    ui.terminal.Theme { bg, cursor_text: bg, ..base }
+}
+
+fn terminal_new_pane(rows: u64, cols: u64) -> ui.terminal.PaneState {
+    let pane = ui.terminal.PaneState.new(rows, cols, .Dark)
+    pane.set_custom_theme(terminal_dark_theme(), .Dark)
+    pane.mono_face = FACE_OPENMONO
+    pane.bold_face = FACE_OPENMONO
+    pane.italic_face = FACE_OPENMONO
+    pane.bold_italic_face = FACE_OPENMONO
+    pane.copy_on_select = true
+    pane
+}
+
+fn terminal_make_tab(
+    op: u8,
+    title: str,
+    kind: str,
+    name: str,
+    ns: str,
+    context: str,
+    kubeconfig: str,
+    program: str,
+    args: Vec<str>,
+    grid: vt.GridSize,
+) -> Result<TerminalTab, str> needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    let cwd = std.sys.Env.var("HOME") ?? ""
+    let session = if kubeconfig.is_empty() {
+        ui.terminal.LocalSession.spawn_with_env(program, args, cwd, grid, [], .None) catch {
+            std.sys.IoError { .. } => return .Err("Couldn't start ${title}.")
+        }
+    } else {
+        ui.terminal.LocalSession.spawn_with_env(program, args, cwd, grid, [("KUBECONFIG", kubeconfig.clone())], .None) catch {
+            std.sys.IoError { .. } => return .Err("Couldn't start ${title}.")
+        }
+    }
+    let handle = match std.hot.try_box_new<ui.terminal.LocalSession>(move session) {
+        .Ok(h) => h
+        .Err(unused) => {
+            let _ = ui.terminal.LocalSession.kill_and_close(move unused)
+            return .Err("Couldn't allocate the terminal session.")
+        }
+    }
+    let pane = terminal_new_pane(grid.rows, grid.cols)
+    .Ok(TerminalTab {
+        pane: move pane
+        tracker: ui.terminal.InputTracker.new()
+        session_handle: handle
+        op
+        title: title.clone()
+        context: context.clone()
+        kind: kind.clone()
+        name: name.clone()
+        ns: ns.clone()
+        exited: false
+        exit_ok: false
+        exit_label: ""
+        eof: false
+        ptr_x: 0.0f32
+        ptr_y: 0.0f32
+        edit_refreshed: false
+        read_buf: std.bytes.Bytes.with_capacity(65_536u64)
+    })
+}
+
+fn terminal_kick_tick(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    s.terminal_tick_gen += 1u64
+    let gen = s.terminal_tick_gen
+    cmds.after(std.time.millis(TERMINAL_TICK_MS), .TerminalTick { gen })
+}
+
+fn terminal_open(
+    mut s: AppState,
+    op: u8,
+    title: str,
+    kind: str,
+    name: str,
+    ns: str,
+    context: str,
+    program: str,
+    args: Vec<str>,
+    mut cmds: ui.Cmds<Msg>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    let defaults = ui.terminal.CellMetrics.default_mono()
+    let default_w = std.f32.max(s.window_w, 600.0f32)
+    let default_sheet = std.f32.max(s.window_h / 3.0f32, 160.0f32)
+    let default_h = std.f32.max(default_sheet - TERMINAL_HEADER_H, 80.0f32)
+    let existing = std.mem.replace(mut s.terminal, .None)
+    let pane_w = if existing is .Some(old) {
+        if old.want_w > 0.0f32 { old.want_w } else { default_w }
+    } else {
+        default_w
+    }
+    let pane_h = if existing is .Some(old) {
+        if old.want_h > 0.0f32 { old.want_h } else { default_h }
+    } else {
+        default_h
+    }
+    let grid = defaults.grid_for(pane_w, pane_h)
+    let kubeconfig = s.kubeconfig_path.clone()
+    let made = terminal_make_tab(op, title, kind, name, ns, context, kubeconfig, program, args, grid)
+    match made {
+        .Err(err) => {
+            s.terminal = existing
+            show_notice(mut s, err, .Danger, mut cmds)
+        }
+        .Ok(tab) => {
+            match existing {
+                .Some(term) => {
+                    term.tabs.push(move tab)
+                    term.active = term.tabs.len() - 1u64
+                    term.minimized = false
+                    term.metrics_ready = false
+                    term.resize_pending = true
+                    s.terminal = .Some(move term)
+                }
+                .None => {
+                    let tabs = Vec.new<TerminalTab>()
+                    tabs.push(move tab)
+                    s.terminal = .Some(TerminalUi {
+                        tabs: move tabs
+                        active: 0u64
+                        minimized: false
+                        maximized: false
+                        metrics_ready: false
+                        metrics_scale: 0.0f32
+                        want_w: pane_w
+                        want_h: pane_h
+                        resize_pending: true
+                    })
+                }
+            }
+            s.terminal_dirty = true
+            cmds.focus(terminal_pane_id())
+            terminal_kick_tick(mut s, mut cmds)
+        }
+    }
+}
+
+fn terminal_session_put(handle: u64, move session: ui.terminal.LocalSession, mut tab: TerminalTab) needs { pty.PtySys, std.os.Libc } {
+    match std.hot.try_box_put<ui.terminal.LocalSession>(handle, move session) {
+        .None => {}
+        .Some(returned) => {
+            let _ = ui.terminal.LocalSession.kill_and_close(move returned)
+            tab.session_handle = 0u64
+        }
+    }
+}
+
+fn terminal_apply_actions(
+    mut s: AppState,
+    mut tab: TerminalTab,
+    mut actions: Vec<ui.terminal.PaneAction>,
+    now: u64,
+) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, ui.desktop.Host } {
+    let handle = tab.session_handle
+    if handle == 0u64 {
+        return
+    }
+    let session = match std.hot.try_box_take<ui.terminal.LocalSession>(handle) {
+        .Some(x) => x
+        .None => {
+            tab.session_handle = 0u64
+            return
+        }
+    }
+    let guard = 0u64
+    while actions.len() > 0u64 && guard < 256u64 {
+        guard += 1u64
+        let act = match actions.try_remove(0u64) {
+            .Some(a) => a
+            .None => break
+        }
+        match move act {
+            .SendBytes(bytes) => {
+                let _ = try { session.send(bytes.view_of())? } catch { std.sys.IoError { .. } => 0u64 }
+            }
+            .ResizePty { size, pixels } => {
+                let _ = try { session.resize(size, pixels)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            .CopyText(text) => {
+                s.job_seq += 1u64
+                let seq = s.job_seq
+                let _ = copy_to_clipboard(text, seq)
+            }
+            .RequestPaste => {
+                if read_clipboard_text() is .Some(clip) {
+                    if !clip.is_empty() {
+                        tab.pane.handle_input(ui.terminal.PaneInput.Paste(clip), now, mut actions)
+                    }
+                }
+            }
+            .OpenLink(target) => {
+                match target {
+                    .Url(uri) => {
+                        if ui.terminal.is_safe_uri_scheme(uri) {
+                            let _ = try { ui.desktop.open_url(uri)?; true } catch {
+                                ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+                            }
+                        }
+                    }
+                    .File { .. } => {}
+                }
+            }
+            .Bell => {}
+            .TitleChanged(_) | .CwdChanged(_) | .OscExt(_) | .TmuxControl(_) => {}
+        }
+    }
+    if session.has_pending_tx() {
+        let _ = try { session.flush_tx()? } catch { std.sys.IoError { .. } => 0u64 }
+    }
+    terminal_session_put(handle, move session, mut tab)
+}
+
+fn terminal_refresh_after_edit(mut s: AppState, kind: str, name: str, ns: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if current_detail(s) is .Some(d) {
+        if d.detail_loaded && d.detail_error.is_empty() && d.tab is .Yaml && d.kind == kind && d.name == name && d.ns == ns {
+            live_top_detail_tab(mut s, mut cmds)
+        }
+    }
+}
+
+fn terminal_tick_tab(
+    mut s: AppState,
+    move tab: TerminalTab,
+    do_resize: bool,
+    want_w: f32,
+    want_h: f32,
+    mut cmds: ui.Cmds<Msg>,
+) -> TerminalTab needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+    let now = std.sys.Clock.now()
+    let actions = Vec.new<ui.terminal.PaneAction>()
+    if do_resize && want_w > 0.0f32 && want_h > 0.0f32 {
+        tab.pane.handle_input(ui.terminal.PaneInput.Resize { width_pt: want_w, height_pt: want_h }, now, mut actions)
+    }
+    let handle = tab.session_handle
+    let exit_status: Option<pty.ExitStatus> = .None
+    let hit_eof = false
+    if handle != 0u64 && !tab.eof {
+        let taken_session = std.hot.try_box_take<ui.terminal.LocalSession>(handle)
+        match taken_session {
+            .Some(session) => {
+                let reads = 0u64
+                while reads < 16u64 {
+                    tab.read_buf.clear()
+                    let pr = ui.terminal.LocalSession.poll_read(mut session, mut tab.read_buf) catch {
+                        std.sys.IoError { .. } => ui.terminal.PollRead.Eof
+                    }
+                    match pr {
+                        .Ready(n) => {
+                            if n > 0u64 {
+                                tab.pane.feed(tab.read_buf.view_of(), now, mut actions)
+                            }
+                            reads += 1u64
+                        }
+                        .Pending => break
+                        .Eof => {
+                            hit_eof = true
+                            break
+                        }
+                    }
+                }
+                if !tab.exited {
+                    exit_status = ui.terminal.LocalSession.try_wait(mut session)
+                }
+                match std.hot.try_box_put<ui.terminal.LocalSession>(handle, move session) {
+                    .None => {}
+                    .Some(returned) => {
+                        let _ = ui.terminal.LocalSession.kill_and_close(move returned)
+                        tab.session_handle = 0u64
+                    }
+                }
+            }
+            .None => {
+                tab.session_handle = 0u64
+            }
+        }
+    }
+    if hit_eof {
+        tab.eof = true
+    }
+    if !tab.exited && (exit_status is .Some(_) || (hit_eof && tab.eof) || tab.session_handle == 0u64) {
+        let label = match exit_status {
+            .Some(status) => terminal_exit_label(status)
+            .None => "Process ended"
+        }
+        tab.exited = true
+        tab.exit_ok = match exit_status {
+            .Some(status) => status.is_success()
+            .None => false
+        }
+        tab.exit_label = label.clone()
+        let banner = terminal_exit_banner(label)
+        tab.pane.feed(banner, now, mut actions)
+        if tab.op == 2u8 && tab.exit_ok && !tab.edit_refreshed {
+            tab.edit_refreshed = true
+            terminal_refresh_after_edit(mut s, tab.kind.clone(), tab.name.clone(), tab.ns.clone(), mut cmds)
+        }
+    }
+    tab.pane.tick(now, mut actions)
+    terminal_apply_actions(mut s, mut tab, mut actions, now)
+    tab
+}
+
+fn terminal_tick(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+    let taken_ui = std.mem.replace(mut s.terminal, .None)
+    let term = match taken_ui {
+        .Some(x) => x
+        .None => return
+    }
+    let do_resize = term.resize_pending
+    term.resize_pending = false
+    let want_w = term.want_w
+    let want_h = term.want_h
+    let tabs = std.mem.replace(mut term.tabs, Vec.new<TerminalTab>())
+    while tabs.len() > 0u64 {
+        let tab = match tabs.try_remove(0u64) {
+            .Some(t) => t
+            .None => break
+        }
+        let updated = terminal_tick_tab(mut s, move tab, do_resize, want_w, want_h, mut cmds)
+        term.tabs.push(move updated)
+    }
+    s.terminal = .Some(move term)
+    s.terminal_dirty = true
+}
+
+fn terminal_tab_restore(mut term: TerminalUi, ix: u64, move tab: TerminalTab) {
+    if ix >= term.tabs.len() {
+        term.tabs.push(move tab)
+    } else {
+        let _ = try { term.tabs.insert(ix, move tab)?; true } catch { std.NotFound { .. } => false }
+    }
+}
+
+fn terminal_handle_host_event(mut s: AppState, ev: ui.engine.HostEvent, mut cmds: ui.Cmds<Msg>) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+    let taken_ui = std.mem.replace(mut s.terminal, .None)
+    let term = match taken_ui {
+        .Some(x) => x
+        .None => return
+    }
+    if term.minimized || term.active >= term.tabs.len() {
+        s.terminal = .Some(move term)
+        return
+    }
+    let ix = term.active
+    let tab = match term.tabs.try_remove(ix) {
+        .Some(t) => t
+        .None => {
+            s.terminal = .Some(move term)
+            return
+        }
+    }
+    if tab.exited && tab.pane.overlay is ui.terminal.Overlay.None && ev.kind == ui.engine.EV_KEY && ev.mods == 0u32 {
+        let is_enter = ev.a == ui.engine.HOST_KEY_ENTER
+        let is_esc = ev.a == ui.engine.HOST_KEY_ESCAPE
+        let is_q = ev.a == 113i32 || ev.a == 81i32
+        if is_enter || is_esc || is_q {
+            terminal_close_session_handle(tab.session_handle)
+            if term.tabs.is_empty() {
+                s.terminal_tick_gen += 1u64
+                s.terminal_dirty = true
+                cmds.focus(ui.Id.none())
+                return
+            }
+            if ix >= term.tabs.len() {
+                term.active = term.tabs.len() - 1u64
+            } else {
+                term.active = ix
+            }
+            term.resize_pending = true
+            let was_minimized = term.minimized
+            s.terminal = .Some(move term)
+            s.terminal_dirty = true
+            if !was_minimized {
+                cmds.focus(terminal_pane_id())
+            }
+            return
+        }
+    }
+    if tab.exited && tab.pane.overlay is ui.terminal.Overlay.None {
+        terminal_tab_restore(mut term, ix, move tab)
+        s.terminal = .Some(move term)
+        return
+    }
+    let now = std.sys.Clock.now()
+    let actions = Vec.new<ui.terminal.PaneAction>()
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_UP {
+        tab.ptr_x = ev.a.to_f32() / 16.0f32
+        tab.ptr_y = ev.b.to_f32() / 16.0f32
+    }
+    let ctx = ui.terminal.InputContext {
+        overlay_open: !(tab.pane.overlay is ui.terminal.Overlay.None)
+        has_selection: tab.pane.selection is .Some(_)
+        platform: ui.terminal.HostPlatform.current()
+    }
+    let metrics = tab.pane.metrics
+    let size = tab.pane.term.size()
+    if ui.terminal.translate_host_event(ev, metrics, size, tab.ptr_x, tab.ptr_y, ctx, "", mut tab.tracker) is .Some(inp) {
+        tab.pane.handle_input(inp, now, mut actions)
+        terminal_apply_actions(mut s, mut tab, mut actions, now)
+    }
+    terminal_tab_restore(mut term, ix, move tab)
+    s.terminal = .Some(move term)
+    s.terminal_dirty = true
+}
+
+fn terminal_handle_pane_input(mut s: AppState, input: ui.terminal.PaneInput, mut cmds: ui.Cmds<Msg>) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+    let taken_ui = std.mem.replace(mut s.terminal, .None)
+    let term = match taken_ui {
+        .Some(x) => x
+        .None => return
+    }
+    if term.minimized || term.active >= term.tabs.len() {
+        s.terminal = .Some(move term)
+        return
+    }
+    let ix = term.active
+    let tab = match term.tabs.try_remove(ix) {
+        .Some(t) => t
+        .None => {
+            s.terminal = .Some(move term)
+            return
+        }
+    }
+    if tab.exited && tab.pane.overlay is ui.terminal.Overlay.None {
+        terminal_tab_restore(mut term, ix, move tab)
+        s.terminal = .Some(move term)
+        return
+    }
+    let now = std.sys.Clock.now()
+    let actions = Vec.new<ui.terminal.PaneAction>()
+    tab.pane.handle_input(input, now, mut actions)
+    terminal_apply_actions(mut s, mut tab, mut actions, now)
+    terminal_tab_restore(mut term, ix, move tab)
+    s.terminal = .Some(move term)
+    s.terminal_dirty = true
+}
+
+fn open_pod_shell(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, pty.PtySys, std.os.Libc } {
     s.pod_menu = .None
     if ix >= s.resources.len() {
         return
@@ -6064,16 +7771,12 @@ fn open_pod_shell(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) needs { std.
         }
     }
     let program = kubectl_program()
-    let kc = s.kubeconfig_path.clone()
-    let command = pod_shell_command(program, kc, ctx.name, r.name.clone(), r.ns.clone())
-    let suffix: u64 = if std.time.wall_ns() > 0i64 { (std.time.wall_ns() / 1_000_000_000i64).to_u64() } else { 0u64 }
-    match open_in_terminal(command, suffix) {
-        .Ok(_) => show_notice(mut s, "Opened a Terminal shell for ${r.name}.", .Info, mut cmds),
-        .Err(err) => show_notice(mut s, "Couldn't open Terminal. ${err}", .Danger, mut cmds)
-    }
+    let args = pod_shell_spawn_args(ctx.name, r.name, r.ns)
+    let title = r.name.clone()
+    terminal_open(mut s, 1u8, title, "Pod", r.name, r.ns, ctx.name, program, args, mut cmds)
 }
 
-fn open_yaml_edit(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn open_yaml_edit(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, pty.PtySys, std.os.Libc } {
     s.detail_menu = false
     let d = match current_detail(s) {
         .Some(x) => x,
@@ -6087,13 +7790,9 @@ fn open_yaml_edit(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Proce
         }
     }
     let program = kubectl_program()
-    let kc = s.kubeconfig_path.clone()
-    let command = edit_yaml_command(program, kc, ctx.name, d.kind.clone(), d.name.clone(), d.ns.clone())
-    let suffix: u64 = if std.time.wall_ns() > 0i64 { (std.time.wall_ns() / 1_000_000_000i64).to_u64() } else { 1u64 }
-    match open_in_terminal(command, suffix) {
-        .Ok(_) => show_notice(mut s, "Opened kubectl edit in Terminal. Refresh (⌘R) when you're done.", .Info, mut cmds),
-        .Err(err) => show_notice(mut s, "Couldn't open Terminal. ${err}", .Danger, mut cmds)
-    }
+    let args = edit_yaml_spawn_args(ctx.name, d.kind, d.name, d.ns)
+    let title = "Edit · ${d.kind}/${d.name}"
+    terminal_open(mut s, 2u8, title, d.kind, d.name, d.ns, ctx.name, program, args, mut cmds)
 }
 
 fn copy_detail_text(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -6141,7 +7840,7 @@ fn copy_detail_text(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Pro
     }
 }
 
-fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, UpdateWorker } {
+fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, UpdateWorker, pty.PtySys, std.os.Libc } {
     match move msg {
         .OnboardingPickFile => {
             let program = kubectl_program()
@@ -6152,6 +7851,21 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
             let program = kubectl_program()
             let from_workspace = s.mode is .Workspace
             choose_kubeconfig(mut s, program, from_workspace)
+        }
+        .OpenSettings => {
+            if s.mode is .Workspace && s.source is .Demo && s.kubeconfig_paths.is_empty() {
+                let prefs = load_persisted_settings()
+                s.kubeconfig_paths = prefs.kubeconfigs.clone()
+            }
+            on(mut s, .OpenSettings, mut cmds)
+        }
+        .SettingsAddKubeconfig => {
+            let program = kubectl_program()
+            settings_add_kubeconfig(mut s, program, mut cmds)
+        }
+        .SettingsRemoveKubeconfig { ix } => {
+            let program = kubectl_program()
+            settings_remove_kubeconfig(mut s, ix, program, mut cmds)
         }
         .OnboardingConnect => {
             connect_from_onboarding(mut s, mut cmds)
@@ -6165,11 +7879,13 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
         }
         .ReloadData => {
             if s.source is .Live && s.mode is .Workspace {
-                stop_live_logs(mut s)
-                s.poll_job = 0u64
-                s.poll_started_ns = 0u64
-                refresh_live(mut s, mut cmds)
-                start_live_watch(mut s, mut cmds)
+                if !s.connecting {
+                    stop_live_logs(mut s)
+                    request_snapshot_refresh(mut s, mut cmds, true)
+                    if s.watch_job == 0u64 {
+                        start_live_watch(mut s, mut cmds)
+                    }
+                }
             } else {
                 on(mut s, .ReloadData, mut cmds)
             }
@@ -6223,6 +7939,69 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
                 live_top_detail_tab(mut s, mut cmds)
             }
         }
+        .CloseTerminal => {
+            terminal_close(mut s, mut cmds)
+        }
+        .TerminalPickTab { ix } => {
+            terminal_select_tab(mut s, ix, mut cmds)
+        }
+        .TerminalCloseTab { ix } => {
+            terminal_close_tab(mut s, ix, mut cmds)
+        }
+        .TerminalToggleMinimize => {
+            terminal_toggle_minimize(mut s, mut cmds)
+        }
+        .TerminalToggleMaximize => {
+            terminal_toggle_maximize(mut s, mut cmds)
+        }
+        .TerminalTick { gen } => {
+            if gen == s.terminal_tick_gen && s.terminal is .Some(_) {
+                terminal_tick(mut s, mut cmds)
+                if gen == s.terminal_tick_gen && s.terminal is .Some(_) {
+                    let minimized = if s.terminal is .Some(t) { t.minimized } else { false }
+                    let delay = if minimized { TERMINAL_MINIMIZED_TICK_MS } else { TERMINAL_TICK_MS }
+                    cmds.after(std.time.millis(delay), .TerminalTick { gen })
+                }
+            }
+        }
+        .TerminalKey { key, mods, repeat } => {
+            let now = std.sys.Clock.now()
+            if terminal_key_host_event(key, mods, repeat, now) is .Some(ev) {
+                terminal_handle_host_event(mut s, ev, mut cmds)
+            }
+        }
+        .TerminalKeyUp { key, mods } => {
+            let now = std.sys.Clock.now()
+            if terminal_key_up_host_event(key, mods, now) is .Some(ev) {
+                terminal_handle_host_event(mut s, ev, mut cmds)
+            }
+        }
+        .TerminalMods { mods } => {
+            let now = std.sys.Clock.now()
+            terminal_handle_host_event(mut s, terminal_mods_host_event(mods, now), mut cmds)
+        }
+        .TerminalText { text } => {
+            if !text.is_empty() {
+                terminal_handle_pane_input(mut s, ui.terminal.PaneInput.Commit { text, composed: false, repeat: false }, mut cmds)
+            }
+        }
+        .TerminalCompose { text, caret } => {
+            terminal_handle_pane_input(mut s, ui.terminal.PaneInput.Preedit { text, cursor: caret }, mut cmds)
+        }
+        .TerminalPointer { phase, x, y, mods, time_ns } => {
+            let t = if time_ns == 0u64 { std.sys.Clock.now() } else { time_ns }
+            if terminal_pointer_host_event(phase, x, y, mods, t) is .Some(ev) {
+                terminal_handle_host_event(mut s, ev, mut cmds)
+            }
+        }
+        .TerminalWheel { dx, dy, precise, mods, time_ns } => {
+            let t = if time_ns == 0u64 { std.sys.Clock.now() } else { time_ns }
+            terminal_handle_host_event(mut s, terminal_wheel_host_event(dx, dy, precise, mods, t), mut cmds)
+        }
+        .TerminalFocus { focused } => {
+            let now = std.sys.Clock.now()
+            terminal_handle_host_event(mut s, terminal_focus_host_event(focused, now), mut cmds)
+        }
         .PodShell { ix } => {
             if s.source is .Live && s.mode is .Workspace {
                 open_pod_shell(mut s, ix, mut cmds)
@@ -6270,10 +8049,26 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
         .PollSnapshot { id } => {
             poll_snapshot_refresh(mut s, id, mut cmds)
         }
-        .LivePollTick { gen } => {
-            if gen == s.poll_gen && s.mode is .Workspace && s.source is .Live && !s.connecting {
-                begin_poll_snapshot_job(mut s, mut cmds)
-                cmds.after(std.time.millis(LIVE_POLL_MS), .LivePollTick { gen })
+        .WatchTick { gen } => {
+            if gen == s.watch_gen && s.mode is .Workspace && s.source is .Live && !s.connecting {
+                poll_live_watch(mut s, mut cmds)
+                if gen == s.watch_gen && s.mode is .Workspace && s.source is .Live && !s.connecting {
+                    cmds.after(std.time.millis(WATCH_TICK_MS), .WatchTick { gen })
+                }
+            }
+        }
+        .WatchRetry { gen } => {
+            if gen == s.watch_gen && s.mode is .Workspace && s.source is .Live && !s.connecting {
+                if s.watch_job == 0u64 {
+                    start_live_watch(mut s, mut cmds)
+                } else if s.poll_job == 0u64 && s.pending_actions.len() == 0u64 {
+                    begin_poll_snapshot_job(mut s, mut cmds)
+                    if s.poll_job == 0u64 {
+                        cmds.after(std.time.millis(WATCH_RETRY_MS), .WatchRetry { gen: s.watch_gen })
+                    }
+                } else {
+                    cmds.after(std.time.millis(WATCH_RETRY_MS), .WatchRetry { gen })
+                }
             }
         }
         .LogsPollTick { gen } => {
@@ -6305,10 +8100,12 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
         }
         .GoToContextPicker => {
             let job = s.connecting_job
-            cancel_live_poll_timer(mut s)
+            stop_live_watch(mut s)
             stop_live_logs(mut s)
             s.poll_job = 0u64
             s.poll_started_ns = 0u64
+            s.refreshing = false
+            s.refresh_manual = false
             on(mut s, .GoToContextPicker, mut cmds)
             if job != 0u64 {
                 remove_snapshot_job(job)
@@ -6336,6 +8133,7 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
             let _ = save_zoom_milli(s.ui_scale_milli)
         }
         .OnboardingUseDemo => {
+            stop_live_watch(mut s)
             stop_live_logs(mut s)
             on(mut s, .OnboardingUseDemo, mut cmds)
         }
@@ -6950,6 +8748,7 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.onboarding_error = ""
                 if s.onboarding_from_workspace {
                     s.kubeconfig_path = s.backup_kubeconfig.clone()
+                    s.kubeconfig_paths = split_kubeconfig_env(s.backup_kubeconfig.clone())
                     s.contexts = s.backup_contexts.clone()
                     s.cluster_ix = s.backup_cluster_ix
                     s.mode = .Workspace
@@ -6959,6 +8758,7 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 }
             } else if s.onboarding_from_workspace {
                 s.kubeconfig_path = s.backup_kubeconfig.clone()
+                s.kubeconfig_paths = split_kubeconfig_env(s.backup_kubeconfig.clone())
                 s.contexts = s.backup_contexts.clone()
                 s.cluster_ix = s.backup_cluster_ix
                 s.mode = .Workspace
@@ -6971,6 +8771,25 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .OnboardingPickFile => {}
         .OnboardingConnect => {}
         .ChangeKubeconfig => {}
+        .OpenSettings => {
+            s.settings_open = true
+            s.settings_error = ""
+            s.settings_section = 0u64
+            s.cluster_menu = false
+            s.pod_menu = .None
+            s.detail_menu = false
+        }
+        .CloseSettings => {
+            s.settings_open = false
+            s.settings_error = ""
+        }
+        .SettingsAddKubeconfig => {}
+        .SettingsRemoveKubeconfig { ix } => {}
+        .SettingsSection { ix } => {
+            if ix < 4u64 {
+                s.settings_section = ix
+            }
+        }
         .OpenDetailTab { ix, tab } => {
             open_detail_at(mut s, ix, tab)
         }
@@ -7172,12 +8991,63 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .PollSnapshot { id } => {
             let _ = id
         }
-        .LivePollTick { gen } => {
+        .WatchTick { gen } => {
+            let _ = gen
+        }
+        .WatchRetry { gen } => {
             let _ = gen
         }
         .LogsPollTick { gen } => {
             let _ = gen
         }
+        .TerminalTick { gen } => {
+            let _ = gen
+        }
+        .TerminalKey { key, mods, repeat } => {
+            let _ = key
+            let _ = mods
+            let _ = repeat
+        }
+        .TerminalKeyUp { key, mods } => {
+            let _ = key
+            let _ = mods
+        }
+        .TerminalMods { mods } => {
+            let _ = mods
+        }
+        .TerminalText { text } => {
+            let _ = text
+        }
+        .TerminalCompose { text, caret } => {
+            let _ = text
+            let _ = caret
+        }
+        .TerminalPointer { phase, x, y, mods, time_ns } => {
+            let _ = phase
+            let _ = x
+            let _ = y
+            let _ = mods
+            let _ = time_ns
+        }
+        .TerminalWheel { dx, dy, precise, mods, time_ns } => {
+            let _ = dx
+            let _ = dy
+            let _ = precise
+            let _ = mods
+            let _ = time_ns
+        }
+        .TerminalFocus { focused } => {
+            let _ = focused
+        }
+        .TerminalPickTab { ix } => {
+            let _ = ix
+        }
+        .TerminalCloseTab { ix } => {
+            let _ = ix
+        }
+        .TerminalToggleMinimize => {}
+        .TerminalToggleMaximize => {}
+        .CloseTerminal => {}
         .RetryLivePoll => {}
         .UpdatePoll => {}
         .InstallUpdate => {}
@@ -7357,11 +9227,11 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-fn handle_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, UpdateWorker } {
+fn handle_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, UpdateWorker, pty.PtySys, std.os.Libc } {
     on_with_io(mut s, move msg, mut cmds)
 }
 
-fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, UpdateWorker } {
+fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, UpdateWorker, pty.PtySys, std.os.Libc } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.font(FACE_OPENMONO, openmono_font_spec(), 0u8)
@@ -7391,6 +9261,8 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
             if !r.is_open(ui.app.MAIN) {
                 if win_dirty { let _ = save_window_size(s.window_w, s.window_h) }
                 if s.log_stream_job != 0u64 { stop_log_stream(s.log_stream_job, s.log_stream_pid) }
+                if s.watch_job != 0u64 { stop_watch_stream(s.watch_job, s.watch_pid) }
+                terminal_cleanup(mut s)
                 clean = true
                 return 2u8
             }
@@ -7413,6 +9285,8 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
                     if r.check_quit_after_step() {
                         if win_dirty { let _ = save_window_size(s.window_w, s.window_h) }
                         if s.log_stream_job != 0u64 { stop_log_stream(s.log_stream_job, s.log_stream_pid) }
+                        if s.watch_job != 0u64 { stop_watch_stream(s.watch_job, s.watch_pid) }
+                        terminal_cleanup(mut s)
                         clean = true
                         return 0u8
                     }
@@ -7430,6 +9304,8 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
                     let log_retry = false
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
+                        let vp = ui.Scene.vp(lw.session.scene)
+                        terminal_apply_layout(mut s, lw.sh, vp)
                         apply_pending_text_drag(mut lw.session.scene, mut s)
                         log_retry = apply_logs_runtime(mut lw.session.scene, mut s, std.sys.Clock.now())
                         draw(s, mut lw.session.scene.draft)
@@ -7443,6 +9319,10 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
                     let sink = r.begin_on_any(slot)
                     on_with_io(mut s, move msg, mut sink)
                     pump = r.end_on_any(slot, move sink)
+                    if s.terminal_dirty {
+                        s.terminal_dirty = false
+                        r.invalidate(ui.app.MAIN)
+                    }
                     let wanted = s.ui_scale_milli
                     if wanted != applied_scale {
                         applied_scale = wanted
@@ -7488,18 +9368,22 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
     if s.log_stream_job != 0u64 {
         stop_log_stream(s.log_stream_job, s.log_stream_pid)
     }
+    if s.watch_job != 0u64 {
+        stop_watch_stream(s.watch_job, s.watch_pid)
+    }
+    terminal_cleanup(mut s)
     0u8
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, http.Client.Host, tls.Unaudited } {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, http.Client.Host, tls.Unaudited, pty.PtySys, std.os.Libc } {
         let (tx, rx) = make_update_channels()
         let inner = make_update_inner(move tx)
         let code = 0u8
         scope {
             let update_task = fork { update_worker_loop(rx, inner.share()) }
             provide { UpdateWorker.Live(inner) } {
-                let boot = if demo_requested() { initial_state() } else { boot_state() }
+                let boot = if demo_requested() { boot_demo_state() } else { boot_state() }
                 code = run_desktop(move boot)
                 UpdateWorker.close()
             }

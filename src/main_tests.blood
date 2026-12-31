@@ -723,6 +723,89 @@ test "ui: detail title is mouse-selectable and copies the selection" {
     assert !w.clipboard.is_empty() && full.contains(w.clipboard)
 }
 
+fn live_refresh_state() -> AppState {
+    let s = initial_state()
+    s.source = .Live
+    s.contexts = [test_context("demo", "orbstack", "http://127.0.0.1:1", "shop")]
+    s.cluster_ix = 0u64
+    s.kubeconfig_path = "/tmp/plexus-refresh-test-kubeconfig"
+    let info = KubeconfigInfo { contexts: s.contexts.clone(), current: "demo" }
+    s.clusters = clusters_from_contexts(info, "demo", "v1.37.2+orb1", 1u64)
+    s
+}
+
+test "manual refresh schedules a detached snapshot job and queues behind actions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-refresh-queue")
+        let s = live_refresh_state()
+        s.pending_actions.push(PendingAction { id: 777u64, op: 1u8, name: "web", kind: "Deployment", ns: "shop" })
+        let cmds = ui.Cmds.new<Msg>()
+        request_snapshot_refresh(mut s, mut cmds, true)
+        assert s.refreshing && s.refresh_manual
+        assert s.poll_job == 0u64
+        s.pending_actions.clear()
+        let cmds2 = ui.Cmds.new<Msg>()
+        request_snapshot_refresh(mut s, mut cmds2, false)
+        assert s.refreshing && s.refresh_manual
+        assert s.poll_job != 0u64 && s.poll_context == "demo"
+        remove_snapshot_job(s.poll_job)
+        s.poll_job = 0u64
+    }
+}
+
+test "snapshot refresh completion applies inventory and clears refreshing state" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-refresh-done")
+        std.sys.Fs.make_dir_all("/tmp/plexus-refresh-done/jobs")?
+        let s = live_refresh_state()
+        let id = 4242u64
+        let p = snapshot_job_paths(id)
+        let meta = r#"{"kind":"List","items":[{"kind":"Namespace","metadata":{"name":"shop"}},{"kind":"Node","metadata":{"name":"orbstack"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"2","memory":"4Gi","pods":"110"}}}]}"#
+        let work = r#"{"kind":"List","items":[{"kind":"Deployment","metadata":{"name":"web","namespace":"shop","creationTimestamp":"2026-12-20T12:00:00Z"},"spec":{"replicas":2,"template":{"spec":{"containers":[{"image":"nginx:1.27-alpine"}]}}},"status":{"readyReplicas":2,"availableReplicas":2,"updatedReplicas":2}}]}"#
+        std.sys.Fs.write(p.meta, std.bytes.of_str(meta))?
+        std.sys.Fs.write(p.work, std.bytes.of_str(work))?
+        std.sys.Fs.write(p.status, std.bytes.of_str("0 0 0 0 0 1 1 0"))?
+        s.poll_job = id
+        s.poll_started_ns = 1u64
+        s.poll_context = "demo"
+        s.refreshing = true
+        s.refresh_manual = true
+        s.cluster_menu = true
+        let cmds = ui.Cmds.new<Msg>()
+        poll_snapshot_refresh(mut s, id, mut cmds)
+        assert !s.refreshing && !s.refresh_manual && s.poll_job == 0u64
+        assert s.resources.len() == 1u64 && s.resources[0u64].name == "web" && s.resources[0u64].ns == "shop"
+        assert s.namespaces.len() == 1u64 && s.namespaces[0u64] == "shop"
+        assert s.notice is .Some(n) && n.text.contains("Refreshed demo")
+        match s.live_summary {
+            .Some(sum) => assert sum.nodes_total == 1u64,
+            .None => assert false
+        }
+    }
+}
+
+test "watch event growth triggers a quiet detached snapshot refresh" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-watch-event")
+        std.sys.Fs.make_dir_all("/tmp/plexus-watch-event/jobs")?
+        let s = live_refresh_state()
+        let id = 5151u64
+        let p = watch_stream_paths(id)
+        std.sys.Fs.write(p.events, std.bytes.of_str("watch-event\n"))?
+        s.watch_job = id
+        s.watch_offset = 0u64
+        s.watch_context = "demo"
+        let cmds = ui.Cmds.new<Msg>()
+        poll_live_watch(mut s, mut cmds)
+        assert s.watch_offset == 12u64
+        assert s.poll_job != 0u64
+        assert !s.refreshing && !s.refresh_manual
+        remove_snapshot_job(s.poll_job)
+        s.poll_job = 0u64
+        remove_watch_stream_files(id)
+    }
+}
+
 test "live poll snapshots update inventory while preserving selection, namespace, and history" {
     let s = initial_state()
     s.source = .Live
@@ -970,6 +1053,54 @@ test "log stream key changes with pod, resource, selector, and context" {
     assert log_stream_key_for("/tmp/kube", "kind-dev", other_sel) != base_key
     assert log_stream_key_for("/tmp/kube", "prod", d.clone()) != base_key
     assert log_stream_key_for("/tmp/other-kube", "kind-dev", d) != base_key
+}
+
+test "log stream reconnect switches from tail to since-time resume args" {
+    let d = base_detail("Deployment", "web", "shop", .Logs)
+    d.selector = [("app", "web")]
+    let initial = log_stream_args_for(d.clone(), "")
+    assert initial.contains("--tail=500") && initial.contains("--timestamps=true")
+    assert !initial.contains("--since-time=2026-12-31T07:57:39.000000000Z")
+    let resume = log_stream_args_for(d, "2026-12-31T07:57:39.000000000Z")
+    assert resume.contains("--since-time=2026-12-31T07:57:39.000000000Z")
+    assert resume.contains("--timestamps=true") && resume.contains("--follow=true")
+    assert !resume.contains("--tail=500")
+}
+
+test "live log stream strips timestamps, keeps all lines, and advances since-time cursor" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-log-resume")
+        std.sys.Fs.make_dir_all("/tmp/plexus-log-resume/jobs")?
+        let s = live_refresh_state()
+        let d = base_detail("Deployment", "web", "shop", .Logs)
+        d.detail_loaded = true
+        d.logs_loaded = true
+        s.details.push(d.clone())
+        let id = 9090u64
+        let p = log_stream_paths(id)
+        let body = "[pod/web-0/web] 2026-12-31T07:57:39.000000000Z newest\n"
+        let i = 0u64
+        while i < 5004u64 {
+            body.push("[pod/web-0/web] 2026-12-31T07:57:38.000000000Z line ${i}\n")
+            i += 1u64
+        }
+        std.sys.Fs.write(p.out, std.bytes.of_str(body))?
+        s.log_stream_job = id
+        s.log_stream_pid = 0u32
+        s.log_stream_key = log_stream_key_for(s.kubeconfig_path.clone(), "demo", d.clone())
+        s.log_stream_offset = 0u64
+        s.log_stream_sync = false
+        let cmds = ui.Cmds.new<Msg>()
+        sync_live_log_stream(mut s, mut cmds)
+        let out = s.details[0u64]
+        assert out.logs.len() == 5005u64
+        assert out.logs[0u64] == "[pod/web-0/web] newest"
+        assert out.logs[1u64] == "[pod/web-0/web] line 0"
+        assert out.logs[5004u64] == "[pod/web-0/web] line 5003"
+        assert s.log_stream_offset == body.len()
+        assert s.log_stream_since_time == "2026-12-31T07:57:39.000000000Z"
+        remove_log_stream_files(id)
+    }
 }
 
 test "incremental log appends keep follow pinned without a stale-range jump" {
@@ -1523,5 +1654,323 @@ test "ui: update button stays top-right beside crowded detail controls" {
             }
         }
         .None => assert false
+    }
+}
+
+fn terminal_active_handle(s: AppState) -> u64 {
+    if s.terminal is .Some(t) {
+        if t.tabs.get_view(t.active) is .Some(tab) {
+            return tab.session_handle
+        }
+    }
+    0u64
+}
+
+fn terminal_contains(s: AppState, needle: str) -> bool {
+    if s.terminal is .Some(t) {
+        if t.tabs.get_view(t.active) is .Some(tab) {
+            let rows = tab.pane.term.rows()
+            for r in 0u64..rows {
+                if tab.pane.term.row_text(r).contains(needle) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+test "embedded terminal PTY round-trips output and keyboard input" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, pty.PtySys, std.os.Libc, ui.desktop.Host.Memory } {
+        std.sys.Env.Test.set("HOME", "/tmp")
+        let s = initial_state()
+        let cmds = ui.Cmds.new<Msg>()
+        terminal_open(mut s, 1u8, "Test", "Pod", "p", "default", "ctx", "/bin/sh", ["-c", "printf 'ready\\n'; IFS= read -r line; printf 'got:%s\\n' \"$$line\""], mut cmds)
+        assert s.terminal is .Some(_)
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        let seen_ready = false
+        while std.sys.Clock.now() < deadline && !seen_ready {
+            terminal_tick(mut s, mut cmds)
+            seen_ready = terminal_contains(s, "ready")
+            if !seen_ready {
+                let h = terminal_active_handle(s)
+                if h != 0u64 {
+                    let _ = std.hot.try_with_box<ui.terminal.LocalSession, bool>(h, |session| ui.terminal.LocalSession.wait_readable(session, 50i32))
+                }
+            }
+        }
+        assert seen_ready
+        terminal_handle_pane_input(mut s, ui.terminal.PaneInput.Commit { text: "hello", composed: false, repeat: false }, mut cmds)
+        let enter = terminal_key_host_event(.Enter, ui.Mods {}, false, std.sys.Clock.now()) ?? return
+        terminal_handle_host_event(mut s, enter, mut cmds)
+        let replied = false
+        while std.sys.Clock.now() < deadline && !replied {
+            terminal_tick(mut s, mut cmds)
+            replied = terminal_contains(s, "got:hello")
+            if !replied {
+                let h = terminal_active_handle(s)
+                if h != 0u64 {
+                    let _ = std.hot.try_with_box<ui.terminal.LocalSession, bool>(h, |session| ui.terminal.LocalSession.wait_readable(session, 50i32))
+                }
+            }
+        }
+        assert replied
+        terminal_close(mut s, mut cmds)
+        assert s.terminal is .None
+    }
+}
+
+
+fn test_terminal_tab(title: str, name: str) -> TerminalTab {
+    let pane = terminal_new_pane(24u64, 80u64)
+    let feed_actions = Vec.new<ui.terminal.PaneAction>()
+    pane.feed("hello terminal\r\n", 1u64, mut feed_actions)
+    TerminalTab {
+        pane: move pane
+        tracker: ui.terminal.InputTracker.new()
+        session_handle: 0u64
+        op: 1u8
+        title: title.clone()
+        context: "orbstack"
+        kind: "Pod"
+        name: name.clone()
+        ns: "shop"
+        exited: false
+        exit_ok: false
+        exit_label: ""
+        eof: false
+        ptr_x: 0.0f32
+        ptr_y: 0.0f32
+        edit_refreshed: false
+        read_buf: std.bytes.Bytes.new()
+    }
+}
+
+fn test_terminal_state() -> AppState {
+    let s = initial_state()
+    let tabs = Vec.new<TerminalTab>()
+    tabs.push(test_terminal_tab("Shell · web-0 · shop", "web-0"))
+    s.terminal = .Some(TerminalUi {
+        tabs: move tabs
+        active: 0u64
+        minimized: false
+        maximized: false
+        metrics_ready: true
+        metrics_scale: 2.0f32
+        want_w: 1480.0f32
+        want_h: 293.0f32
+        resize_pending: false
+    })
+    s
+}
+
+test "terminal overlay renders, focuses on click, and maps input events" {
+    let s = test_terminal_state()
+    let w = ui.Scene.open<Msg>(256u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let pane_id = terminal_pane_id()
+    let r = match w.rect_of(pane_id) { .Some(x) => x, .None => { assert false; return } }
+    assert r.w > 1400.0f32 && r.h > 260.0f32 && r.h < 400.0f32
+    assert (r.y + r.h - 1000.0f32).abs() < 2.0f32
+    assert w.rect_of(ui.key("root").child("terminal_layer").child("terminal_panel").child("terminal_header").child("terminal_controls").child("terminal_close")) is .Some(_)
+    w.input_with(mut s, ui.Input.Focus { id: pane_id }, draw, test_on)
+    assert ui.Scene.focused(w) == pane_id
+    w.input_with(mut s, ui.Input.Down { x: r.x + 40.0, y: r.y + 40.0 }, draw, test_on)
+    assert ui.Scene.focused(w) == pane_id
+    match terminal_on_input(ui.InputEvent {
+        kind: ui.InputKind.Key { key: .Char { ch: 104u32 }, repeat: false }
+        x: 0.0f32
+        y: 0.0f32
+        rect: ui.Rect.zero()
+        mods: ui.Mods { cmd: true }
+        time_ns: 77u64
+    }) {
+        .Send(.TerminalKey { key, mods, repeat }) => {
+            assert key is .Char { ch: 104u32 } && mods.cmd && !repeat
+        }
+        _ => assert false
+    }
+    match terminal_on_input(ui.InputEvent {
+        kind: ui.InputKind.Wheel { dx: 0.0f32, dy: 24.0f32, precise: true }
+        x: 0.0f32
+        y: 0.0f32
+        rect: ui.Rect.zero()
+        mods: ui.Mods {}
+        time_ns: 99u64
+    }) {
+        .Send(.TerminalWheel { dx, dy, precise, time_ns }) => {
+            assert dx == 0.0f32 && dy == 24.0f32 && precise && time_ns == 99u64
+        }
+        _ => assert false
+    }
+}
+
+
+test "terminal tabs switch, close, minimize, and maximize" {
+    provide { pty.PtySys, std.os.Libc } {
+        let s = test_terminal_state()
+        let term = std.mem.replace(mut s.terminal, .None) ?? return
+        term.tabs.push(test_terminal_tab("Shell · db-0 · data", "db-0"))
+        s.terminal = .Some(move term)
+        let cmds = ui.Cmds.new<Msg>()
+        terminal_select_tab(mut s, 1u64, mut cmds)
+        assert s.terminal is .Some(t) && t.tabs.len() == 2u64 && t.active == 1u64
+        let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(terminal_pane_id()) is .Some(_)
+        terminal_toggle_minimize(mut s, mut cmds)
+        assert s.terminal is .Some(t) && t.minimized
+        assert !terminal_drawer_captures_input(s)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(terminal_pane_id()) is .None
+        assert w.rect_of(ui.key("root").child("terminal_layer").child("terminal_panel").child("terminal_header").child("terminal_tabs").child("terminal_tab").index(0u64)) is .Some(_)
+        terminal_toggle_minimize(mut s, mut cmds)
+        terminal_toggle_maximize(mut s, mut cmds)
+        assert s.terminal is .Some(t) && t.maximized && !t.minimized
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let big = match w.rect_of(terminal_pane_id()) { .Some(r) => r, .None => { assert false; return } }
+        assert big.h > 900.0f32
+        terminal_select_tab(mut s, 0u64, mut cmds)
+        assert s.terminal is .Some(t) && t.active == 0u64
+        terminal_close_tab(mut s, 0u64, mut cmds)
+        assert s.terminal is .Some(t) && t.tabs.len() == 1u64 && t.active == 0u64
+        terminal_close_tab(mut s, 0u64, mut cmds)
+        assert s.terminal is .None
+    }
+}
+
+test "embedded terminal opens multiple shell tabs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, pty.PtySys, std.os.Libc, ui.desktop.Host.Memory } {
+        std.sys.Env.Test.set("HOME", "/tmp")
+        let s = initial_state()
+        let cmds = ui.Cmds.new<Msg>()
+        terminal_open(mut s, 1u8, "Shell · first", "Pod", "first", "shop", "ctx", "/bin/sh", ["-c", "printf 'first-ready\\n'; sleep 5"], mut cmds)
+        terminal_open(mut s, 1u8, "Shell · second", "Pod", "second", "shop", "ctx", "/bin/sh", ["-c", "printf 'second-ready\\n'; sleep 5"], mut cmds)
+        assert s.terminal is .Some(t) && t.tabs.len() == 2u64 && t.active == 1u64
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        let saw_second = false
+        while std.sys.Clock.now() < deadline && !saw_second {
+            terminal_tick(mut s, mut cmds)
+            saw_second = terminal_contains(s, "second-ready")
+            if !saw_second {
+                let h = terminal_active_handle(s)
+                if h != 0u64 {
+                    let _ = std.hot.try_with_box<ui.terminal.LocalSession, bool>(h, |session| ui.terminal.LocalSession.wait_readable(session, 50i32))
+                }
+            }
+        }
+        assert saw_second
+        terminal_select_tab(mut s, 0u64, mut cmds)
+        let saw_first = false
+        while std.sys.Clock.now() < deadline && !saw_first {
+            terminal_tick(mut s, mut cmds)
+            saw_first = terminal_contains(s, "first-ready")
+            if !saw_first {
+                let h = terminal_active_handle(s)
+                if h != 0u64 {
+                    let _ = std.hot.try_with_box<ui.terminal.LocalSession, bool>(h, |session| ui.terminal.LocalSession.wait_readable(session, 50i32))
+                }
+            }
+        }
+        assert saw_first
+        terminal_close_tab(mut s, 0u64, mut cmds)
+        assert s.terminal is .Some(t) && t.tabs.len() == 1u64 && t.active == 0u64
+        terminal_close(mut s, mut cmds)
+        assert s.terminal is .None
+    }
+}
+
+
+test "ui: Cmd+, opens settings with kubeconfig list and remove controls, Escape closes" {
+    let panel_sz = settings_panel_size(ui.Size { w: 1480.0, h: 1000.0 })
+    assert (panel_sz.w - 1184.0).abs() < 0.01 && (panel_sz.h - 800.0).abs() < 0.01
+    let small_sz = settings_panel_size(ui.Size { w: 900.0, h: 600.0 })
+    assert small_sz.w <= 852.0 && small_sz.h <= 552.0
+    let s = initial_state()
+    s.kubeconfig_paths = ["/tmp/kind.yaml", "/tmp/prod.yaml"]
+    s.kubeconfig_path = kubeconfig_env_value(s.kubeconfig_paths)
+    s.contexts = [
+        test_context("kind", "kind", "https://127.0.0.1:6443", "default"),
+        test_context("prod", "prod", "https://prod.example", "shop"),
+    ]
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let nav_settings = ui.key("root").child("shell").child("sidebar").child("sidebar_footer").child("nav_settings")
+    assert w.rect_of(nav_settings) is .Some(_)
+    w.input_with(mut s, .Activate { id: nav_settings }, draw, test_on)
+    assert s.settings_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let panel = ui.key("root").child("settings_layer").child("center").child("panel")
+    assert w.rect_of(panel) is .Some(_)
+    let tabs = panel.child("settings_sidebar").child("settings_tab")
+    assert w.rect_of(tabs.index(0u64)) is .Some(_)
+    assert w.rect_of(tabs.index(1u64)) is .Some(_)
+    assert w.rect_of(tabs.index(2u64)) is .Some(_)
+    assert w.rect_of(tabs.index(3u64)) is .Some(_)
+    let content = panel.child("settings_content")
+    assert w.rect_of(content.child("settings_content_head").child("settings_close")) is .Some(_)
+    let body = content.child("settings_body")
+    assert w.rect_of(body.child("settings_foot").child("settings_actions").child("settings_add")) is .Some(_)
+    assert w.rect_of(body.child("settings_foot").child("settings_actions").child("settings_done")) is .Some(_)
+    let list = body.child("settings_scroll").child("settings_list")
+    assert w.rect_of(list.child("settings_file").index(0u64).child("settings_remove")) is .Some(_)
+    assert w.rect_of(list.child("settings_file").index(1u64).child("settings_remove")) is .Some(_)
+
+    // Sidebar sections switch the content pane.
+    w.input_with(mut s, .Activate { id: tabs.index(1u64) }, draw, test_on)
+    assert s.settings_section == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let zoom_in = content.child("settings_body").child("zoom_card").child("zoom_row").child("zoom_controls").child("zoom_in")
+    assert w.rect_of(zoom_in) is .Some(_)
+    let before_zoom = s.ui_scale_milli
+    w.input_with(mut s, .Activate { id: zoom_in }, draw, test_on)
+    assert s.ui_scale_milli > before_zoom
+    w.input_with(mut s, .Activate { id: tabs.index(2u64) }, draw, test_on)
+    assert s.settings_section == 2u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(content.child("settings_body").child("settings_shortcuts_scroll").child("shortcuts_card").child("shortcut_row").index(0u64)) is .Some(_)
+    w.input_with(mut s, .Activate { id: tabs.index(3u64) }, draw, test_on)
+    assert s.settings_section == 3u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(content.child("settings_body").child("settings_about_scroll").child("about_content").child("about_card")) is .Some(_)
+    w.input_with(mut s, .Activate { id: tabs.index(0u64) }, draw, test_on)
+    assert s.settings_section == 0u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, test_on)
+    assert !s.settings_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("settings_layer")) is .None
+
+    w.input_with(mut s, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.settings_open && s.settings_section == 0u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let done = ui.key("root").child("settings_layer").child("center").child("panel").child("settings_content").child("settings_body").child("settings_foot").child("settings_actions").child("settings_done")
+    w.input_with(mut s, .Activate { id: done }, draw, test_on)
+    assert !s.settings_open
+}
+
+test "settings removing the last kubeconfig clears the saved connection and returns live workspace to onboarding" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-settings-remove-test")
+        let s = live_refresh_state()
+        s.kubeconfig_paths = ["/tmp/only-kubeconfig"]
+        s.kubeconfig_path = "/tmp/only-kubeconfig"
+        s.settings_open = true
+        let cmds = ui.Cmds.new<Msg>()
+        settings_remove_kubeconfig(mut s, 0u64, "/usr/bin/true", mut cmds)
+        assert s.kubeconfig_paths.is_empty() && s.kubeconfig_path.is_empty()
+        assert s.contexts.is_empty()
+        assert s.mode is .Onboarding && s.onboarding_step == 0u64 && !s.settings_open
+        let saved = load_persisted_settings()
+        assert saved.kubeconfigs.is_empty() && saved.kubeconfig.is_empty()
     }
 }
