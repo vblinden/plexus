@@ -3,7 +3,7 @@ namespace plexus
 
 /// User font slot for OpenMono; the built-in FACE_MONO slot cannot be overridden.
 pub const FACE_OPENMONO: u8 = 16u8
-const SIDEBAR_W: f32 = 396.0
+const SIDEBAR_RESIZER_W: f32 = 5.0f32
 const WATCH_TICK_MS: i64 = 150i64
 const WATCH_RETRY_MS: i64 = 5000i64
 const METRICS_REFRESH_MS: i64 = 5000i64
@@ -50,6 +50,35 @@ pub struct NavSnapshot {
     screen: Screen
     tab: Tab
     ns_ix: u64
+}
+
+@derive(Copy, Eq)
+pub enum PaletteKind {
+    AllNamespaces
+    Namespace
+    Screen
+    Tab
+    Settings
+    Forwards
+    Resource
+    Cluster
+}
+
+@derive(Copy, Eq)
+pub enum PaletteMode {
+    Commands
+    Clusters
+}
+
+pub struct PaletteItem {
+    kind: PaletteKind
+    ix: u64
+    order: u64
+    score: i64
+    label: str
+    detail: str
+    group: str
+    symbol: str
 }
 
 @derive(Copy, Eq)
@@ -187,6 +216,7 @@ pub struct AppState {
     query: str
     find_open: bool
     find_query: str
+    sort_col: SortColumn
     sort_desc: bool
     selected: Option<u64>
     confirm_delete: bool
@@ -215,6 +245,10 @@ pub struct AppState {
     settings_open: bool
     settings_error: str
     settings_section: u64
+    palette_open: bool
+    palette_mode: PaletteMode
+    palette_query: str
+    palette_ix: u64
     kubectl_path: str
     kubectl_bundled: str
     kubectl_error: str
@@ -243,6 +277,10 @@ pub struct AppState {
     connecting_ctx_ix: u64
     window_w: f32
     window_h: f32
+    sidebar_w: f32
+    sidebar_hover: bool
+    sidebar_drag_active: bool
+    sidebar_drag_start_w: f32
     col_widths: Vec<f32>
     col_drag_active: bool
     col_drag_col: u64
@@ -333,7 +371,7 @@ pub enum Msg {
     ClearSearch
     FindChanged { text: str }
     CloseFind
-    ToggleSort
+    SortBy { col: SortColumn }
     SelectResource { ix: u64 }
     CloseInspector
     RestartResource
@@ -396,6 +434,8 @@ pub enum Msg {
     CopyDetailText
     ColumnDrag { col: u64, next_col: u64, phase: u8, dx: f32, avail: f32 }
     ColumnHover { over: bool }
+    SidebarDrag { phase: u8, dx: f32, max_w: f32 }
+    SidebarHover { over: bool }
     HoverTip { text: str, x: f32, y: f32 }
     WatchTick { gen: u64 }
     WatchRetry { gen: u64 }
@@ -425,6 +465,13 @@ pub enum Msg {
     TextEditIgnored
     TextDrag { field: u64, x: f32, y: f32, phase: u8, end: u32 }
     GoToContextPicker
+    OpenCommandPalette
+    OpenClusterPalette
+    CloseCommandPalette
+    PaletteQueryChanged { text: str }
+    PaletteMove { down: bool }
+    PaletteConfirm
+    PalettePick { ix: u64 }
     OpenSettings
     CloseSettings
     SettingsAddKubeconfig
@@ -451,6 +498,7 @@ fn blank_state() -> AppState {
         query: ""
         find_open: false
         find_query: ""
+        sort_col: .Status
         sort_desc: true
         selected: .None
         confirm_delete: false
@@ -479,6 +527,10 @@ fn blank_state() -> AppState {
         settings_open: false
         settings_error: ""
         settings_section: 0u64
+        palette_open: false
+        palette_mode: .Commands
+        palette_query: ""
+        palette_ix: 0u64
         kubectl_path: ""
         kubectl_bundled: ""
         kubectl_error: ""
@@ -507,6 +559,10 @@ fn blank_state() -> AppState {
         connecting_ctx_ix: 0u64
         window_w: 1480.0f32
         window_h: 1000.0f32
+        sidebar_w: SIDEBAR_WIDTH_DEFAULT
+        sidebar_hover: false
+        sidebar_drag_active: false
+        sidebar_drag_start_w: SIDEBAR_WIDTH_DEFAULT
         col_widths: default_col_widths()
         col_drag_active: false
         col_drag_col: 0u64
@@ -617,6 +673,7 @@ fn enter_demo(mut s: AppState) {
     s.tab = .Applications
     s.ns_ix = std.u64.MAX
     s.query = ""
+    s.sort_col = .Status
     s.sort_desc = true
     s.selected = .None
     s.confirm_delete = false
@@ -635,6 +692,10 @@ fn enter_demo(mut s: AppState) {
     s.settings_open = false
     s.settings_error = ""
     s.settings_section = 0u64
+    s.palette_open = false
+    s.palette_mode = .Commands
+    s.palette_query = ""
+    s.palette_ix = 0u64
     s.kube_drag_ix = std.u64.MAX
     s.kube_drag_to = std.u64.MAX
     s.port_forwards.clear()
@@ -1010,8 +1071,16 @@ fn pill(mut v: ui.View<Msg>, key: str, text: str, fg: ui.Color) {
 // ---------------------------------------------------------------------------
 // Scrollable table helpers
 
-fn content_width(vp: ui.Size) -> f32 {
-    std.f32.max(vp.w - SIDEBAR_W - 1.0, 520.0)
+fn sidebar_max_w(viewport_w: f32) -> f32 {
+    std.f32.min(SIDEBAR_WIDTH_MAX, std.f32.max(viewport_w - 520.0f32 - SIDEBAR_RESIZER_W, SIDEBAR_WIDTH_MIN))
+}
+
+fn effective_sidebar_w(s: AppState, viewport_w: f32) -> f32 {
+    std.f32.clamp(s.sidebar_w, SIDEBAR_WIDTH_MIN, sidebar_max_w(viewport_w))
+}
+
+fn content_width(s: AppState, vp: ui.Size) -> f32 {
+    std.f32.max(vp.w - effective_sidebar_w(s, vp.w) - SIDEBAR_RESIZER_W, 520.0)
 }
 
 fn row_heights(viewport_h: f32) -> f32 {
@@ -1129,7 +1198,336 @@ fn sidebar_namespace_order(s: AppState) -> Vec<u64> {
     active
 }
 
-fn namespace_row(mut v: ui.View<Msg>, ix: u64, name: str, selected: bool, muted: bool, move msg: Msg, query: str) {
+fn palette_match_score(label: str, detail: str, group: str, query: str) -> i64 {
+    let q = query.trim()
+    if q.is_empty() { return 1i64 }
+    let tokens = std.text.split_whitespace(q)
+    let total = 0i64
+    for token in tokens {
+        let t = std.text.lower(token)
+        let label_l = std.text.lower(label)
+        let s = -1i64
+        if label_l == t {
+            s = 120i64
+        } else if label_l.starts_with(t.clone()) {
+            s = 95i64
+        } else if contains_ci(label, t.clone()) {
+            s = 70i64
+        } else if contains_ci(detail, t.clone()) {
+            s = 45i64
+        } else if contains_ci(group, t.clone()) {
+            s = 25i64
+        }
+        if s < 0i64 { return -1i64 }
+        total += s
+    }
+    total
+}
+
+fn palette_push(mut out: Vec<PaletteItem>, kind: PaletteKind, ix: u64, move label: str, move detail: str, move group: str, move symbol: str, query: str) {
+    let score = palette_match_score(label.clone(), detail.clone(), group.clone(), query)
+    if score < 0i64 { return }
+    let order = out.len()
+    out.push(PaletteItem { kind, ix, order, score, label, detail, group, symbol })
+}
+
+fn cluster_palette_items(s: AppState) -> Vec<PaletteItem> {
+    let out: Vec<PaletteItem> = Vec.new<PaletteItem>()
+    let q = s.palette_query.trim().clone()
+    let i = 0u64
+    while i < s.clusters.len() {
+        if s.clusters.get_view(i) is .Some(cl) {
+            let name = cl.name.clone()
+            let detail = if cl.is_live {
+                if cl.version.is_empty() { "${cl.context} · ${cl.server}" } else { "${cl.context} · ${cl.version} · ${cl.nodes} nodes" }
+            } else {
+                "${cl.context} · ${cl.version} · ${cl.nodes} nodes"
+            }
+            let group = if i == s.cluster_ix { "Current" } else { "Cluster" }
+            palette_push(mut out, .Cluster, i, name, detail, group, "network", q)
+        }
+        i += 1u64
+    }
+    out.sort_by(|a: PaletteItem, b: PaletteItem| -> std.Ordering {
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else { .Equal }
+    })
+    out
+}
+
+fn command_palette_items(s: AppState) -> Vec<PaletteItem> {
+    if s.palette_mode is .Clusters {
+        return cluster_palette_items(s)
+    }
+    let out: Vec<PaletteItem> = Vec.new<PaletteItem>()
+    let q = s.palette_query.trim().clone()
+    palette_push(mut out, .AllNamespaces, 0u64, "All namespaces", "Clear namespace filter", "Namespaces", "square.stack.3d.up", q)
+    let order = sidebar_namespace_order(s)
+    for oi in 0..order.len() {
+        let i = order[oi]
+        if s.namespaces.get_view(i) is .Some(ns) {
+            let name: str = "${ns}"
+            palette_push(mut out, .Namespace, i, name.clone(), "Namespace", "Namespaces", "folder", q)
+        }
+    }
+    palette_push(mut out, .Tab, 0u64, "Applications", "Browse tab", "Navigation", "square.grid.2x2", q)
+    palette_push(mut out, .Tab, 1u64, "All Resources", "Browse tab", "Navigation", "square.stack.3d.up", q.clone())
+    palette_push(mut out, .Screen, 1u64, "Utilization", "Dashboard", "Navigation", "chart.bar", q)
+    palette_push(mut out, .Forwards, 0u64, "Port forwards", "Forwarded ports", "Navigation", "network", q)
+    palette_push(mut out, .Settings, 0u64, "Settings", "Kubeconfigs, kubectl, appearance", "Navigation", "settings", q)
+    let ri = 0u64
+    while ri < s.resources.len() {
+        if s.resources.get_view(ri) is .Some(r) {
+            if !r.deleted {
+                let label = r.name.clone()
+                let detail = "${r.kind} · ${r.ns}"
+                palette_push(mut out, .Resource, ri, label, detail, "Resources", kind_symbol(r.kind.clone()), q)
+            }
+        }
+        ri += 1u64
+    }
+    out.sort_by(|a: PaletteItem, b: PaletteItem| -> std.Ordering {
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else { .Equal }
+    })
+    out
+}
+
+fn open_command_palette(mut s: AppState, mode: PaletteMode, mut cmds: ui.Cmds<Msg>) {
+    if s.mode is .Workspace {
+        s.palette_open = true
+        s.palette_mode = mode
+        s.palette_query = ""
+        s.palette_ix = 0u64
+        s.settings_open = false
+        s.settings_error = ""
+        s.kubectl_error = ""
+        s.forwards_open = false
+        s.cluster_menu = false
+        s.pod_menu = .None
+        s.detail_menu = false
+        s.confirm_delete = false
+        s.scale_ix = std.u64.MAX
+        s.scale_error = ""
+        s.pf_ix = std.u64.MAX
+        s.pf_error = ""
+        cmds.focus(ui.key("root").child("command_palette_layer").child("center").child("panel").child("palette_search").child("field"))
+    }
+}
+
+fn palette_pick(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) {
+    let items = command_palette_items(s)
+    if ix >= items.len() { return }
+    let item = items[ix].clone()
+    s.palette_open = false
+    s.palette_query = ""
+    s.palette_ix = 0u64
+    match item.kind {
+        .AllNamespaces => {
+            let tab = s.tab
+            record_nav(mut s, .Browse, tab, std.u64.MAX)
+        }
+        .Namespace => {
+            if item.ix < s.namespaces.len() {
+                let tab = s.tab
+                record_nav(mut s, .Browse, tab, item.ix)
+            }
+        }
+        .Screen => {
+            let target = if item.ix == 0u64 { Screen.Browse } else { Screen.Utilization }
+            let tab = s.tab
+            let ns = s.ns_ix
+            record_nav(mut s, target, tab, ns)
+        }
+        .Tab => {
+            let target = if item.ix == 0u64 { Tab.Applications } else { Tab.AllResources }
+            let ns = s.ns_ix
+            record_nav(mut s, .Browse, target, ns)
+        }
+        .Settings => {
+            s.settings_open = true
+            s.settings_error = ""
+            s.kubectl_error = ""
+            s.settings_section = 0u64
+            s.kube_drag_ix = std.u64.MAX
+            s.kube_drag_to = std.u64.MAX
+            s.cluster_menu = false
+            s.pod_menu = .None
+            s.detail_menu = false
+        }
+        .Forwards => {
+            s.forwards_open = true
+            s.settings_open = false
+            s.cluster_menu = false
+            s.pod_menu = .None
+            s.detail_menu = false
+        }
+        .Resource => {
+            if item.ix < s.resources.len() {
+                let r = s.resources[item.ix].clone()
+                if !r.deleted {
+                    let ns_ix = namespace_ix_by_name(s.namespaces, r.ns.clone())
+                    let tab = s.tab
+                    record_nav(mut s, .Browse, tab, ns_ix)
+                    open_detail_at(mut s, item.ix, .Overview)
+                }
+            }
+        }
+        .Cluster => {
+            if item.ix < s.clusters.len() && item.ix != s.cluster_ix {
+                let cname = s.clusters[item.ix].name.clone()
+                reload_for_cluster(mut s, item.ix)
+                show_notice(mut s, "Connected to ${cname} (demo context).", .Info, mut cmds)
+            }
+        }
+    }
+    let _ = cmds
+}
+
+fn palette_window(start: u64, count: u64, rows: u64) -> u64 {
+    if count <= rows || rows == 0u64 { 0u64 } else { std.num.min(start, count - rows) }
+}
+
+fn palette_max_rows(vp_h: f32) -> u64 {
+    let avail = std.f32.max(vp_h - 300.0f32, 120.0f32)
+    std.num.min(std.num.max(avail / 48.0f32, 3.0f32).to_u64(), 9u64)
+}
+
+fn palette_item_row(mut v: ui.View<Msg>, row_ix: u64, result_ix: u64, item: PaletteItem, selected: bool) {
+    let id = v.id_at("palette_row", row_ix)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if selected { soft_tint(c(0x2c2c30)) } else { clear() })
+        hover_bg: .Some(if selected { soft_tint_hover(c(0x323236)) } else { c(0x2f2f33) })
+        pressed_bg: .Some(if selected { soft_tint_hover(c(0x323236)) } else { c(0x38383c) })
+        radius: 7.0
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
+        focus_for: id
+    })
+    v.row_at("palette_row", row_ix, ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, style: row_st, align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(.PalettePick { ix: result_ix })
+        v.describe_click_label("${item.group}: ${item.label}")
+        lucide_icon(mut v, "icon", item.symbol.clone(), 18.0, 14.0, 1u8, ui.IconTint.Color { color: if selected { blue() } else { text_muted() } })
+        v.col("palette_text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+            let lf = ui.Font.sized(13.8, ui.FACE_MEDIUM)
+            let shown = ellipsize(mut v, item.label.clone(), lf, 360.0)
+            let ls = v.style(ui.Style { font: lf, color: .Some(if selected { text_primary() } else { text_secondary() }) })
+            v.text("label", shown, ls)
+            let df = ui.Font.sized(11.7, ui.FACE_REGULAR)
+            let dshown = ellipsize(mut v, item.detail.clone(), df, 360.0)
+            let ds = v.style(ui.Style { font: df, color: .Some(text_muted()) })
+            v.text("detail", dshown, ds)
+        })
+        let gf = ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        let gs = v.style(ui.Style { font: gf, color: .Some(if selected { blue() } else { text_dim() }) })
+        v.text("group", item.group, gs)
+    }
+}
+
+fn command_palette_layer(mut v: ui.View<Msg>, s: AppState) {
+    let vp = v.vp()
+    let clusters_mode = s.palette_mode is .Clusters
+    let placeholder = if clusters_mode { "Search clusters…" } else { "Search commands" }
+    let empty_title = if clusters_mode { "No matching clusters" } else { "No matching commands" }
+    let empty_detail = if clusters_mode { "Try a cluster, context, or server." } else { "Try a namespace, resource name, or screen." }
+    let results = command_palette_items(s)
+    let count = results.len()
+    let selected = if count == 0u64 { 0u64 } else if s.palette_ix < count { s.palette_ix } else { count - 1u64 }
+    let max_rows = palette_max_rows(vp.h)
+    let start = if count > max_rows { std.num.min(palette_window(selected, count, max_rows), selected) } else { 0u64 }
+    let shown_rows = if count == 0u64 { 0u64 } else if count - start > max_rows { max_rows } else { count - start }
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.48)) })
+    v.stack("command_palette_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseCommandPalette)
+        v.key(.Up, ui.Mods {}, .PaletteMove { down: false })
+        v.key(.Down, ui.Mods {}, .PaletteMove { down: true })
+        v.key(.Enter, ui.Mods {}, .PaletteConfirm)
+        let scrim_st = v.style(ui.Style { bg: .Some(clear()) })
+        v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
+        v.on_click(.CloseCommandPalette)
+        let center_st = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 96.0, right: 24.0, bottom: 24.0 } })
+        v.col("center", ui.Box { w: .Fill, h: .Fill, style: center_st, align: .Center, justify: .Start }, |mut v| {
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c(0x252528))
+                border_w: 1.0
+                border: .Some(c(0x3d3d41))
+                radius: 14.0
+                clip_children: true
+                shadow_blur: 34.0
+                shadow_dy: 12.0
+                shadow_alpha: 0.46
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: 680.0 }, h: .Hug, style: panel_st, gap: 0.0 }, |mut v| {
+                let search_st = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 10.0, right: 14.0, bottom: 10.0 } })
+                v.row("palette_search", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, style: search_st, align: .Center, gap: 10.0 }, |mut v| {
+                    lucide_icon(mut v, "search_icon", "magnifyingglass", 18.0, 14.0, 1u8, ui.IconTint.Color { color: text_muted() })
+                    let font = ui.Font.sized(15.5, ui.FACE_REGULAR)
+                    let field_st = v.style(ui.Style { bg: .Some(clear()), color: .Some(text_primary()), font, pad: ui.Insets.zero() })
+                    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, font: .Some(font), style: field_st }
+                    v.field("field", placeholder, s.palette_query, spec, |move next| .PaletteQueryChanged { text: move next })
+                    v.on_input(|move e| -> ui.Reply<Msg> {
+                        match e.kind {
+                            .Key { key: .Up, .. } => .Send(.PaletteMove { down: false }),
+                            .Key { key: .Down, .. } => .Send(.PaletteMove { down: true }),
+                            .Key { key: .Enter, .. } => .Send(.PaletteConfirm),
+                            .Key { key: .Escape, .. } => .Send(.CloseCommandPalette),
+                            _ => .Pass
+                        }
+                    })
+                    let key_st = v.style(ui.Style {
+                        bg: .Some(c(0x2e2e32))
+                        border_w: 1.0
+                        border: .Some(c(0x444448))
+                        radius: 5.0
+                        pad: ui.Insets.xy(6.0, 3.0)
+                    })
+                    v.row("esc_key", ui.Box { w: .Hug, h: .Hug, style: key_st, align: .Center }, |mut v| {
+                        let ks = txt(mut v, 10.5, FACE_OPENMONO, text_dim())
+                        v.text("t", "esc", ks)
+                    })
+                })
+                let line_st = v.style(ui.Style { bg: .Some(c(0x343438)) })
+                v.col("palette_sep0", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st }, |mut v| { v.decorative() })
+                if count == 0u64 {
+                    v.col("palette_empty", ui.Box { w: .Fill, h: .Fixed { pt: 108.0 }, align: .Center, justify: .Center, gap: 5.0 }, |mut v| {
+                        lucide_icon(mut v, "empty_icon", "magnifyingglass", 22.0, 17.0, 0u8, ui.IconTint.Color { color: text_dim() })
+                        let ts = txt(mut v, 14.0, ui.FACE_MEDIUM, text_secondary())
+                        v.text("title", empty_title, ts)
+                        let ds = txt(mut v, 12.2, ui.FACE_REGULAR, text_muted())
+                        v.text("detail", empty_detail, ds)
+                    })
+                } else {
+                    let list_pad = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+                    v.col("palette_list", ui.Box { w: .Fill, h: .Hug, style: list_pad, gap: 2.0 }, |mut v| {
+                        for row_i in 0..shown_rows {
+                            let result_ix = start + row_i
+                            palette_item_row(mut v, row_i, result_ix, results[result_ix].clone(), result_ix == selected)
+                        }
+                    })
+                }
+                let line2 = v.style(ui.Style { bg: .Some(c(0x343438)) })
+                v.col("palette_sep1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line2 }, |mut v| { v.decorative() })
+                let foot_st = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } })
+                v.row("palette_foot", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, style: foot_st, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    let hs = txt(mut v, 11.5, ui.FACE_REGULAR, text_dim())
+                    v.text("hint", "↑↓ navigate   ↵ select   esc close", hs)
+                    let cs = txt(mut v, 11.5, FACE_OPENMONO, text_dim())
+                    let count_text = if count == 0u64 { "0 results" } else { "${selected + 1u64} / ${count}" }
+                    v.text("count", count_text, cs)
+                })
+            })
+        })
+    }
+}
+
+fn namespace_row(mut v: ui.View<Msg>, ix: u64, name: str, selected: bool, muted: bool, move msg: Msg, query: str, name_w: f32) {
     let id = v.id_at("ns_row", ix)
     let st = v.style(ui.Style {
         bg: .Some(if selected { soft_tint(c(0x353538)) } else { clear() })
@@ -1157,15 +1555,16 @@ fn namespace_row(mut v: ui.View<Msg>, ix: u64, name: str, selected: bool, muted:
         v.on_click(move msg)
         v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
         lucide_icon(mut v, "folder", if selected { "folder.fill" } else { "folder" }, 18.0, 14.0, 0u8, ui.IconTint.Color { color: icon_ink })
-        cell_text_find(mut v, "name", name, 14.8, ui.FACE_REGULAR, text_ink, SIDEBAR_W - 16.0 - 20.0 - 18.0 - 9.0 - 8.0, query)
+        cell_text_find(mut v, "name", name, 14.8, ui.FACE_REGULAR, text_ink, name_w, query)
     }
 }
 
-fn sidebar(mut v: ui.View<Msg>, s: AppState) {
+fn sidebar(mut v: ui.View<Msg>, s: AppState, sidebar_w: f32) {
     let sb = sidebar_bg()
     let fq = active_find_query(s)
     let root_st = v.style(ui.Style { bg: .Some(sb) })
-    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, style: root_st }, |mut v| {
+    let name_w = std.f32.max(sidebar_w - 71.0f32, 80.0f32)
+    v.col("sidebar", ui.Box { w: .Fixed { pt: sidebar_w }, h: .Fill, style: root_st }, |mut v| {
         // Leave room for the native traffic lights: the macOS host uses a
         // transparent full-size title bar, so window controls overlay the top-left.
         let top_pad = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 34.0, right: 10.0, bottom: 4.0 } })
@@ -1193,7 +1592,7 @@ fn sidebar(mut v: ui.View<Msg>, s: AppState) {
                         if s.namespaces.get_view(i) is .Some(ns) {
                             let ns_name: str = "${ns}"
                             let muted = namespace_is_muted(s, ns_name.clone())
-                            namespace_row(mut v, i, ns_name, selected, muted, .PickNamespace { ix: i }, fq)
+                            namespace_row(mut v, i, ns_name, selected, muted, .PickNamespace { ix: i }, fq, name_w)
                         }
                     }
                 })
@@ -1206,6 +1605,36 @@ fn sidebar(mut v: ui.View<Msg>, s: AppState) {
             let pf_label = if pf_count > 0u64 { "Port forwards · ${pf_count}" } else { "Port forwards" }
             nav_row(mut v, "nav_forwards", "network", pf_label, s.forwards_open, .OpenForwards)
             nav_row(mut v, "nav_settings", "settings", "Settings", s.settings_open, .OpenSettings)
+        })
+    })
+}
+
+fn sidebar_resizer(mut v: ui.View<Msg>, s: AppState, viewport_w: f32) {
+    let dragging = s.sidebar_drag_active
+    let hovered = s.sidebar_hover || dragging
+    let max_w = sidebar_max_w(viewport_w)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if dragging { blue().with_alpha(0.28) } else { clear() })
+        hover_bg: .Some(if dragging { blue().with_alpha(0.28) } else { c(0x282c36) })
+        pressed_bg: .Some(blue().with_alpha(0.28))
+    })
+    v.stack("shell_divider", ui.Box { w: .Fixed { pt: SIDEBAR_RESIZER_W }, h: .Fill }, |mut v| {
+        v.row("divider_row", ui.Box { w: .Fill, h: .Fill, style: row_st, align: .Center, justify: .Center }, |mut v| {
+            let line_st = v.style(ui.Style { bg: .Some(if hovered { blue().with_alpha(0.72) } else { c(0x313133) }) })
+            v.rect("divider_line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line_st })
+        })
+        v.on_drag(|ev| -> Option<Msg> {
+            let phase = if ev.kind is .Start { 0u8 } else if ev.kind is .Move { 1u8 } else if ev.kind is .End { 2u8 } else { 3u8 }
+            .Some(.SidebarDrag { phase, dx: ev.dx, max_w: max_w })
+        })
+        v.on_input(|move e| -> ui.Reply<Msg> {
+            if e.kind is .Move {
+                .Send(.SidebarHover { over: true })
+            } else if e.kind is .Leave {
+                .Send(.SidebarHover { over: false })
+            } else {
+                .Pass
+            }
         })
     })
 }
@@ -1519,11 +1948,32 @@ fn table_cols(cw: f32, widths: Vec<f32>, show_ns: bool) -> Cols {
     Cols { show_ns, name, kind, ns, pods, cpu, mem, status }
 }
 
-fn resizable_header_cell(mut v: ui.View<Msg>, key: str, label: str, width: f32, col: u64, next_col: u64, avail: f32) {
+fn sort_column_for_col(col: u64) -> SortColumn {
+    match col {
+        0u64 => .Name
+        1u64 => .Kind
+        2u64 => .Namespace
+        3u64 => .Pods
+        4u64 => .Cpu
+        5u64 => .Mem
+        _ => .Status
+    }
+}
+
+fn resizable_header_cell(mut v: ui.View<Msg>, key: str, label: str, width: f32, col: u64, next_col: u64, avail: f32, sort_col: SortColumn, sort_desc: bool) {
     v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 38.0 } }, |mut v| {
-        v.row("label_row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 } }, |mut v| {
-            let s = txt(mut v, 14.0, ui.FACE_MEDIUM, text_muted())
-            selectable_text(mut v, "t", label, s)
+        let cell_col = sort_column_for_col(col)
+        let active = sort_col == cell_col
+        let label_ink = if active { text_primary() } else { text_muted() }
+        let click_st = v.style(ui.Style { radius: 5.0, hover_bg: .Some(c(0x28282b)) })
+        v.row("label_row", ui.Box { w: .Fill, h: .Fill, style: click_st, align: .Center, gap: 5.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 } }, |mut v| {
+            v.on_click(.SortBy { col: cell_col })
+            v.describe_click_label(if active && sort_desc { "Sort ascending by ${label}" } else { "Sort descending by ${label}" })
+            let s = txt(mut v, 14.0, ui.FACE_MEDIUM, label_ink)
+            v.text("t", label, s)
+            if active {
+                lucide_icon(mut v, "sort_arrow", if sort_desc { "arrowtriangle.down.fill" } else { "arrowtriangle.up.fill" }, 9.0, 7.0, 1u8, ui.IconTint.Color { color: text_primary() })
+            }
         })
         v.row("resize_row", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
             let hst = v.style(ui.Style { bg: .Some(clear()), hover_bg: .Some(clear()), pressed_bg: .Some(clear()) })
@@ -1558,34 +2008,37 @@ fn resizable_header_cell(mut v: ui.View<Msg>, key: str, label: str, width: f32, 
     })
 }
 
-fn table_header(mut v: ui.View<Msg>, cols: Cols, sort_desc: bool, avail: f32) {
+fn table_header(mut v: ui.View<Msg>, cols: Cols, sort_col: SortColumn, sort_desc: bool, avail: f32) {
     let header_st = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 0.0 } })
     v.col("table_header_wrap", ui.Box { w: .Fill, h: .Hug, style: header_st, gap: 0.0 }, |mut v| {
         v.row("table_header", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center }, |mut v| {
             let h = 14.0f32
             if cols.show_ns {
-                resizable_header_cell(mut v, "h_name", "Name", cols.name, 0u64, 1u64, avail)
-                resizable_header_cell(mut v, "h_kind", "Kind", cols.kind, 1u64, 2u64, avail)
-                resizable_header_cell(mut v, "h_ns", "Namespace", cols.ns, 2u64, 3u64, avail)
-                resizable_header_cell(mut v, "h_pods", "Pods", cols.pods, 3u64, 4u64, avail)
-                resizable_header_cell(mut v, "h_cpu", "CPU Usage", cols.cpu, 4u64, 5u64, avail)
-                resizable_header_cell(mut v, "h_mem", "Mem Usage", cols.mem, 5u64, 6u64, avail)
+                resizable_header_cell(mut v, "h_name", "Name", cols.name, 0u64, 1u64, avail, sort_col, sort_desc)
+                resizable_header_cell(mut v, "h_kind", "Kind", cols.kind, 1u64, 2u64, avail, sort_col, sort_desc)
+                resizable_header_cell(mut v, "h_ns", "Namespace", cols.ns, 2u64, 3u64, avail, sort_col, sort_desc)
+                resizable_header_cell(mut v, "h_pods", "Pods", cols.pods, 3u64, 4u64, avail, sort_col, sort_desc)
+                resizable_header_cell(mut v, "h_cpu", "CPU Usage", cols.cpu, 4u64, 5u64, avail, sort_col, sort_desc)
+                resizable_header_cell(mut v, "h_mem", "Mem Usage", cols.mem, 5u64, 6u64, avail, sort_col, sort_desc)
             } else {
-                resizable_header_cell(mut v, "h_name", "Name", cols.name, 0u64, 1u64, avail)
-                resizable_header_cell(mut v, "h_kind", "Kind", cols.kind, 1u64, 3u64, avail)
-                resizable_header_cell(mut v, "h_pods", "Pods", cols.pods, 3u64, 4u64, avail)
-                resizable_header_cell(mut v, "h_cpu", "CPU Usage", cols.cpu, 4u64, 5u64, avail)
-                resizable_header_cell(mut v, "h_mem", "Mem Usage", cols.mem, 5u64, 6u64, avail)
+                resizable_header_cell(mut v, "h_name", "Name", cols.name, 0u64, 1u64, avail, sort_col, sort_desc)
+                resizable_header_cell(mut v, "h_kind", "Kind", cols.kind, 1u64, 3u64, avail, sort_col, sort_desc)
+                resizable_header_cell(mut v, "h_pods", "Pods", cols.pods, 3u64, 4u64, avail, sort_col, sort_desc)
+                resizable_header_cell(mut v, "h_cpu", "CPU Usage", cols.cpu, 4u64, 5u64, avail, sort_col, sort_desc)
+                resizable_header_cell(mut v, "h_mem", "Mem Usage", cols.mem, 5u64, 6u64, avail, sort_col, sort_desc)
             }
             v.col("h_status", ui.Box { w: .Fixed { pt: cols.status }, h: .Hug, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
                 let id = v.scope_id().child("sort")
+                let active_status = sort_col is .Status
                 let st = v.style(ui.Style { radius: 5.0, hover_bg: .Some(c(0x28282b)), pad: ui.Insets { left: 0.0, top: 5.0, right: 6.0, bottom: 5.0 }, focus_for: id })
                 v.row("sort", ui.Box { w: .Hug, h: .Hug, style: st, align: .Center, gap: 6.0 }) { mut v =>
-                    v.on_click(.ToggleSort)
-                    v.describe_click_label(if sort_desc { "Sort ascending by status" } else { "Sort descending by status" })
-                    let s = txt(mut v, h, ui.FACE_MEDIUM, text_primary())
+                    v.on_click(.SortBy { col: .Status })
+                    v.describe_click_label(if active_status && sort_desc { "Sort ascending by status" } else { "Sort descending by status" })
+                    let s = txt(mut v, h, ui.FACE_MEDIUM, if active_status { text_primary() } else { text_muted() })
                     v.text("label", "Status", s)
-                    lucide_icon(mut v, "arrow", if sort_desc { "arrowtriangle.down.fill" } else { "arrowtriangle.up.fill" }, 10.0, 7.5, 1u8, ui.IconTint.Color { color: text_primary() })
+                    if active_status {
+                        lucide_icon(mut v, "arrow", if sort_desc { "arrowtriangle.down.fill" } else { "arrowtriangle.up.fill" }, 10.0, 7.5, 1u8, ui.IconTint.Color { color: text_primary() })
+                    }
                 }
             }
         })
@@ -1698,9 +2151,9 @@ fn browse_view(mut v: ui.View<Msg>, s: AppState, cw: f32, row_h: f32) {
     let show_ns = !(s.ns_ix < s.namespaces.len())
     let cols = table_cols(cw, s.col_widths, show_ns)
     let apps_only = s.tab is .Applications
-    let list = visible(s.resources, s.namespaces, apps_only, s.ns_ix, s.query, s.sort_desc)
+    let list = visible_sorted(s.resources, s.namespaces, apps_only, s.ns_ix, s.query, s.sort_col, s.sort_desc)
     v.col("browse", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-        table_header(mut v, cols, s.sort_desc, avail)
+        table_header(mut v, cols, s.sort_col, s.sort_desc, avail)
         if list.is_empty() {
             empty_state(mut v, s)
         } else {
@@ -1855,7 +2308,6 @@ fn cluster_menu_layer(mut v: ui.View<Msg>, s: AppState) {
                 let reload_label = if s.source is .Live { "Refresh cluster data" } else { "Reload demo data" }
                 cluster_menu_row(mut v, "reload", "arrow.clockwise", reload_label, .ReloadData)
                 cluster_menu_row(mut v, "change_kubeconfig", "folder", "Change kubeconfig…", .ChangeKubeconfig)
-                cluster_menu_row(mut v, "settings", "settings", "Settings…", .OpenSettings)
             }
         })
     }
@@ -2296,9 +2748,6 @@ fn port_forward_prompt_layer(mut v: ui.View<Msg>, s: AppState) {
                         v.text("sub", shown, ss)
                     })
                 })
-                let body = "Forward a local port to this resource through kubectl. The forward listens on 127.0.0.1 only."
-                let bs = txt(mut v, 13.0, ui.FACE_REGULAR, text_secondary())
-                v.text("body", body, bs)
                 if !s.pf_error.is_empty() {
                     let es = txt(mut v, 12.5, ui.FACE_REGULAR, red())
                     v.text("error", s.pf_error, es)
@@ -2308,8 +2757,8 @@ fn port_forward_prompt_layer(mut v: ui.View<Msg>, s: AppState) {
                     port_forward_field(mut v, "remote", "Remote port", s.pf_remote, false)
                 })
                 v.row("buttons", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }, |mut v| {
-                    action_button(mut v, "cancel_forward", "Cancel", "", .Neutral, .ClosePortForwardPrompt)
-                    action_button(mut v, "confirm_forward", "Start forwarding", "network", .Neutral, .ConfirmPortForward)
+                    onb_secondary_button_sm(mut v, "cancel_forward", "Cancel", "", .Fixed { pt: 78.0 }, .ClosePortForwardPrompt)
+                    onb_primary_button_sm(mut v, "confirm_forward", "Start forwarding", "network", .Fixed { pt: 152.0 }, .ConfirmPortForward)
                 })
             })
         })
@@ -2395,7 +2844,7 @@ fn forwards_layer(mut v: ui.View<Msg>, s: AppState) {
                         let ts = txt(mut v, 14.0, ui.FACE_MEDIUM, text_secondary())
                         v.text("title", "No port forwards yet", ts)
                         let bs = txt(mut v, 12.5, ui.FACE_REGULAR, text_muted())
-                        v.text("body", "Open a Pod or Service and choose Port forward… from its actions menu.", bs)
+                        v.text("body", "Open a Pod or Service and choose Port forward…", bs)
                     })
                 } else {
                     let n_f = s.port_forwards.len().to_f32()
@@ -2408,11 +2857,6 @@ fn forwards_layer(mut v: ui.View<Msg>, s: AppState) {
                         })
                     })
                 }
-                v.row("forwards_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, |mut v| {
-                    let hs = txt(mut v, 12.0, ui.FACE_REGULAR, text_dim())
-                    v.text("hint", "Forwards listen on 127.0.0.1 while Plexus is running.", hs)
-                    action_button(mut v, "forwards_done", "Done", "", .Neutral, .CloseForwards)
-                })
             })
         })
     })
@@ -4390,6 +4834,50 @@ fn onb_secondary_button(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
     }
 }
 
+fn onb_primary_button_sm(mut v: ui.View<Msg>, key: str, label: str, symbol: str, w: ui.Sizing, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(c(0xf0f0f2))
+        hover_bg: .Some(c(0xffffff))
+        pressed_bg: .Some(c(0xdcdce0))
+        radius: 7.0
+        pad: ui.Insets.xy(11.0, 0.0)
+        focus_for: id
+    })
+    v.row(key, ui.Box { w, h: .Fixed { pt: 34.0 }, style: st, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        if !symbol.is_empty() {
+            lucide_icon(mut v, "icon", symbol, 15.0, 11.5, 1u8, ui.IconTint.Color { color: c(0x1c1c1f) })
+        }
+        let ts = txt(mut v, 12.8, ui.FACE_SEMIBOLD, c(0x1c1c1f))
+        v.text("label", label, ts)
+    }
+}
+
+fn onb_secondary_button_sm(mut v: ui.View<Msg>, key: str, label: str, symbol: str, w: ui.Sizing, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(c(0x2a2a2d))
+        hover_bg: .Some(c(0x343438))
+        pressed_bg: .Some(c(0x2e2e32))
+        border_w: 1.0
+        border: .Some(c(0x3d3d41))
+        radius: 7.0
+        pad: ui.Insets.xy(11.0, 0.0)
+        focus_for: id
+    })
+    v.row(key, ui.Box { w, h: .Fixed { pt: 34.0 }, style: st, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        if !symbol.is_empty() {
+            lucide_icon(mut v, "icon", symbol, 16.0, 12.0, 1u8, ui.IconTint.Color { color: text_secondary() })
+        }
+        let ts = txt(mut v, 12.8, ui.FACE_MEDIUM, text_secondary())
+        v.text("label", label, ts)
+    }
+}
+
 fn onb_link_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
@@ -4800,8 +5288,6 @@ fn settings_sidebar(mut v: ui.View<Msg>, s: AppState, h: f32) {
         v.col("sidebar_hint", ui.Box { w: .Fill, h: .Hug, style: hs, gap: 3.0 }) { mut v =>
             let ts = txt(mut v, 11.3, ui.FACE_REGULAR, text_dim())
             v.text("hint", "Changes save automatically.", ts)
-            let ks = txt(mut v, 11.3, ui.FACE_MEDIUM, text_dim())
-            v.text("key", "⌘, opens Settings", ks)
         }
     })
 }
@@ -4924,14 +5410,6 @@ fn settings_card_style(mut v: ui.View<Msg>) -> ui.StyleId {
 fn settings_kubeconfigs_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
     let paths = active_kubeconfig_paths(s)
     v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
-        v.col("settings_intro", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            let ds = txt(mut v, 13.0, ui.FACE_REGULAR, text_muted())
-            let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
-            let l1 = ellipsize(mut v, "Files are merged in order with kubectl — the first file that defines a context wins.", f, inner_w)
-            let l2 = ellipsize(mut v, "Drag rows to reorder; changes apply immediately to the active connection.", f, inner_w)
-            v.text("line1", l1, ds)
-            v.text("line2", l2, ds)
-        }
         section_label(mut v, "KUBECONFIG FILES")
         if !s.settings_error.is_empty() {
             settings_error_box(mut v, s.settings_error)
@@ -4960,24 +5438,9 @@ fn settings_kubeconfigs_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
                 })
             })
         }
-        let demo_bg = s.mode is .Workspace && s.source is .Demo
-        let summary = if paths.len() == 0u64 {
-            "No files configured"
-        } else if demo_bg {
-            if paths.len() == 1u64 { "1 file configured" } else { "${paths.len()} files configured" }
-        } else if paths.len() == 1u64 {
-            "1 file · ${s.contexts.len()} contexts merged"
-        } else {
-            "${paths.len()} files · ${s.contexts.len()} contexts merged"
-        }
-        v.row("settings_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, |mut v| {
-            let ss = txt(mut v, 12.2, ui.FACE_REGULAR, text_dim())
-            v.col("summary_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                selectable_text(mut v, "settings_summary", summary, ss)
-            }
+        v.row("settings_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }, |mut v| {
             v.row("settings_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
-                onb_secondary_button(mut v, "settings_done", "Done", "", .Fixed { pt: 86.0 }, .CloseSettings)
-                onb_primary_button(mut v, "settings_add", "Add kubeconfig…", "plus", .Fixed { pt: 176.0 }, .SettingsAddKubeconfig)
+                onb_primary_button_sm(mut v, "settings_add", "Add kubeconfig…", "plus", .Fixed { pt: 164.0 }, .SettingsAddKubeconfig)
             })
         })
     })
@@ -5002,21 +5465,13 @@ fn settings_kubectl_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
     let bundled = !s.kubectl_bundled.is_empty()
     let source_text = if custom { "Custom override" } else if bundled { "Bundled with Plexus" } else { "System PATH" }
     let resolved = if custom { abbreviate_path(s.kubectl_path.clone()) } else if bundled { abbreviate_path(s.kubectl_bundled.clone()) } else { "kubectl" }
-    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, |mut v| {
-        v.col("kubectl_intro", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-            let ds = txt(mut v, 13.0, ui.FACE_REGULAR, text_muted())
-            let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
-            let l1 = ellipsize(mut v, "Choose a custom kubectl binary, or use the copy bundled with Plexus.", f, inner_w)
-            let l2 = ellipsize(mut v, "PLEXUS_KUBECTL overrides this setting when set.", f, inner_w)
-            v.text("line1", l1, ds)
-            v.text("line2", l2, ds)
-        })
+    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
         section_label(mut v, "KUBECTL BINARY")
         if !s.kubectl_error.is_empty() {
             settings_error_box(mut v, s.kubectl_error)
         }
         let card_st = settings_card_style(mut v)
-        v.col("kubectl_card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 14.0 }, |mut v| {
+        v.col("kubectl_card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }, |mut v| {
             v.row("kubectl_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }, |mut v| {
                 let mark_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c(0x1f1f22), blue(), 0.16)), corners: .Circle })
                 v.row("kubectl_mark", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, style: mark_st, align: .Center, justify: .Center }, |mut v| {
@@ -5033,36 +5488,29 @@ fn settings_kubectl_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
                     selectable_text(mut v, "path", shown, ps)
                 })
             })
-            v.row("kubectl_actions", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }, |mut v| {
+        })
+        v.spacer("kubectl_fill", .Fill, .Fill)
+        v.row("settings_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }, |mut v| {
+            v.row("settings_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
                 if custom {
-                    action_button(mut v, "kubectl_clear", "Use default", "arrow.clockwise", .Neutral, .SettingsClearKubectl)
+                    onb_secondary_button_sm(mut v, "kubectl_clear", "Use default", "arrow.clockwise", .Fixed { pt: 108.0 }, .SettingsClearKubectl)
                 }
-                action_button(mut v, "kubectl_choose", "Choose kubectl…", "folder", .Neutral, .SettingsChooseKubectl)
+                onb_primary_button_sm(mut v, "kubectl_choose", "Choose kubectl…", "folder", .Fixed { pt: 158.0 }, .SettingsChooseKubectl)
             })
         })
-        let note = if !s.kubectl_path.is_empty() {
-            "The custom binary is used for all kubectl commands, watches, logs, metrics, actions, and terminals."
-        } else {
-            "Resolution order: PLEXUS_KUBECTL, custom override, bundled kubectl, then kubectl on PATH."
-        }
-        let ns = txt(mut v, 12.2, ui.FACE_REGULAR, text_dim())
-        let shown = ellipsize(mut v, note, ui.Font.sized(12.2, ui.FACE_REGULAR), inner_w)
-        v.text("kubectl_note", shown, ns)
     })
 }
 
 fn settings_appearance_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
     let _ = inner_w
-    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, |mut v| {
+    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
         section_label(mut v, "ZOOM")
         let card_st = settings_card_style(mut v)
-        v.col("zoom_card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 14.0 }, |mut v| {
+        v.col("zoom_card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }, |mut v| {
             v.row("zoom_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0 }, |mut v| {
-                v.col("zoom_text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.col("zoom_text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                     let ts = txt(mut v, 14.0, ui.FACE_MEDIUM, text_primary())
                     v.text("title", "Interface scale", ts)
-                    let bs = txt(mut v, 12.5, ui.FACE_REGULAR, text_muted())
-                    v.text("body", "Applies to the whole workspace and terminal.", bs)
                 }
                 v.row("zoom_controls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
                     settings_square_button(mut v, "zoom_out", "minus", .ZoomOut, "Zoom out")
@@ -5074,17 +5522,12 @@ fn settings_appearance_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
                     settings_square_button(mut v, "zoom_in", "plus", .ZoomIn, "Zoom in")
                 })
             })
-            v.row("zoom_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }, |mut v| {
-                let hs = txt(mut v, 12.0, ui.FACE_REGULAR, text_dim())
-                v.text("hint", "Shortcuts: ⌘+ / ⌘− / ⌘0", hs)
-                action_button(mut v, "zoom_reset", "Reset zoom", "arrow.clockwise", .Neutral, .ZoomReset)
-            })
         })
-        section_label(mut v, "WINDOW")
-        let win_st = settings_card_style(mut v)
-        v.col("window_card", ui.Box { w: .Fill, h: .Hug, style: win_st }, |mut v| {
-            settings_info_row(mut v, "win_size", "Window size", "${s.window_w.to_u64()} × ${s.window_h.to_u64()}", true)
-            settings_info_row(mut v, "win_save", "Memory", "Saved automatically with column widths.", false)
+        v.spacer("appearance_fill", .Fill, .Fill)
+        v.row("settings_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }, |mut v| {
+            v.row("settings_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                onb_secondary_button_sm(mut v, "zoom_reset", "Reset zoom", "arrow.clockwise", .Fixed { pt: 118.0 }, .ZoomReset)
+            })
         })
     })
 }
@@ -5119,8 +5562,10 @@ fn settings_shortcuts_body(mut v: ui.View<Msg>, inner_w: f32) {
         let card_st = settings_card_style(mut v)
         v.scroll("settings_shortcuts_scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
             v.col("shortcuts_card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }, |mut v| {
-                let keys: [str; 9] = ["⌘,", "⌘F", "⌘R", "⌘+ / ⌘=", "⌘−", "⌘0", "Esc", "Enter", "⌘C"]
-                let labels: [str; 9] = [
+                let keys: [str; 11] = ["⌘K", "⌘P", "⌘,", "⌘F", "⌘R", "⌘+ / ⌘=", "⌘−", "⌘0", "Esc", "Enter", "⌘C"]
+                let labels: [str; 11] = [
+                    "Open the command palette",
+                    "Switch cluster",
                     "Open settings",
                     "Find or search on the current screen",
                     "Refresh cluster data or reload demo data",
@@ -5131,7 +5576,7 @@ fn settings_shortcuts_body(mut v: ui.View<Msg>, inner_w: f32) {
                     "Connect to the selected context in onboarding",
                     "Copy selected text, logs, or YAML",
                 ]
-                for i in 0..9u64 {
+                for i in 0..11u64 {
                     settings_shortcut_row(mut v, i, keys[i], labels[i])
                 }
             })
@@ -5245,6 +5690,8 @@ fn settings_layer(mut v: ui.View<Msg>, s: AppState) {
     let layer_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.52)) })
     v.stack("settings_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
         v.key(.Escape, ui.Mods {}, .CloseSettings)
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenCommandPalette)
+        v.key(.Char { ch: 'p' }, ui.Mods { cmd: true }, .OpenClusterPalette)
         let scrim_st = v.style(ui.Style { bg: .Some(clear()) })
         v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
         v.on_click(.CloseSettings)
@@ -5484,7 +5931,7 @@ fn apply_logs_runtime(mut scene: ui.Scene<Msg>, mut s: AppState, now_ns: u64) ->
         s.logs_scroll_valid = false
         return false
     }
-    let cw = content_width(ui.Scene.vp(scene))
+    let cw = content_width(s, ui.Scene.vp(scene))
     let layout_stale = !s.logs_layout_valid || s.logs_layout_dirty || (s.logs_layout_width - cw).abs() > 0.5f32
     if layout_stale {
         rebuild_log_layout(mut s, d.clone(), cw)
@@ -5650,7 +6097,7 @@ fn logs_scrollbar_layer(mut v: ui.View<Msg>, s: AppState) {
     let vp = v.vp()
     let bottom = std.f32.max(vp.h - top - view_h, 0.0f32)
     let layer_st = v.style(ui.Style {
-        pad: ui.Insets { left: SIDEBAR_W + 1.0, top: top + 4.0, right: 4.0, bottom: bottom + 4.0 }
+        pad: ui.Insets { left: effective_sidebar_w(s, vp.w) + SIDEBAR_RESIZER_W, top: top + 4.0, right: 4.0, bottom: bottom + 4.0 }
         overlay: true
         blocks_input: false
     })
@@ -5688,7 +6135,7 @@ fn logs_follow_layer(mut v: ui.View<Msg>, s: AppState) {
         return
     }
     let wrap_st = v.style(ui.Style {
-        pad: ui.Insets { left: SIDEBAR_W + 1.0, top: 0.0, right: 24.0, bottom: 22.0 }
+        pad: ui.Insets { left: effective_sidebar_w(s, v.vp().w) + SIDEBAR_RESIZER_W, top: 0.0, right: 24.0, bottom: 22.0 }
         overlay: true
         blocks_input: false
     })
@@ -5911,14 +6358,14 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
         onboarding_root(mut v, s, vp)
         return
     }
-    let cw = content_width(vp)
+    let sidebar_w = effective_sidebar_w(s, vp.w)
+    let cw = content_width(s, vp)
     let rh = row_heights(vp.h)
     let root_st = v.style(ui.Style { bg: .Some(main_bg()), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.row("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
-            sidebar(mut v, s)
-            let sep_st = v.style(ui.Style { bg: .Some(c(0x313133)) })
-            v.rect("shell_divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+            sidebar(mut v, s, sidebar_w)
+            sidebar_resizer(mut v, s, vp.w)
             let main_st = v.style(ui.Style { bg: .Some(main_bg()) })
             v.col("main", ui.Box { w: .Fill, h: .Fill, style: main_st }, |mut v| {
                 topbar(mut v, s, cw)
@@ -5935,15 +6382,19 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
             })
         })
 
-        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSettings)
-        if !s.settings_open && !terminal_drawer_captures_input(s) {
-            v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
-            v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .ReloadData)
-            zoom_keys(mut v)
-            if s.find_open {
-                v.key(.Escape, ui.Mods {}, .CloseFind)
-            } else if s.details.len() > 0u64 {
-                v.key(.Escape, ui.Mods {}, .DetailBack)
+        if !s.palette_open {
+            v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenCommandPalette)
+            v.key(.Char { ch: 'p' }, ui.Mods { cmd: true }, .OpenClusterPalette)
+            v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSettings)
+            if !s.settings_open && !terminal_drawer_captures_input(s) {
+                v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
+                v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .ReloadData)
+                zoom_keys(mut v)
+                if s.find_open {
+                    v.key(.Escape, ui.Mods {}, .CloseFind)
+                } else if s.details.len() > 0u64 {
+                    v.key(.Escape, ui.Mods {}, .DetailBack)
+                }
             }
         }
         logs_scrollbar_layer(mut v, s)
@@ -5995,6 +6446,9 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
         }
         if s.settings_open {
             settings_layer(mut v, s)
+        }
+        if s.palette_open {
+            command_palette_layer(mut v, s)
         }
     }
 }
@@ -6157,6 +6611,7 @@ fn reload_for_cluster(mut s: AppState, ix: u64) {
     s.detail_menu = false
     s.screen = .Browse
     s.tab = .Applications
+    s.sort_col = .Status
     s.sort_desc = true
     let first = NavSnapshot { screen: .Browse, tab: .Applications, ns_ix: std.u64.MAX }
     s.nav_history.clear()
@@ -6355,6 +6810,7 @@ fn boot_state() -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, st
     s.ui_scale_milli = prefs.zoom_milli
     s.window_w = prefs.window_w
     s.window_h = prefs.window_h
+    s.sidebar_w = prefs.sidebar_w
     s.col_widths = prefs.col_widths.clone()
     s.kubectl_path = prefs.kubectl_path.clone()
     let bundled_kubectl = bundled_kubectl_path(std.sys.Process.self_path() ?? "")
@@ -6406,6 +6862,7 @@ fn boot_demo_state() -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     s.ui_scale_milli = prefs.zoom_milli
     s.window_w = prefs.window_w
     s.window_h = prefs.window_h
+    s.sidebar_w = prefs.sidebar_w
     s.col_widths = prefs.col_widths.clone()
     s.kubectl_path = prefs.kubectl_path.clone()
     let bundled_kubectl = bundled_kubectl_path(std.sys.Process.self_path() ?? "")
@@ -9130,6 +9587,12 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
                 let _ = save_col_widths(s.col_widths)
             }
         }
+        .SidebarDrag { phase, dx, max_w } => {
+            on(mut s, .SidebarDrag { phase, dx, max_w }, mut cmds)
+            if phase == 2u8 {
+                let _ = save_sidebar_width(s.sidebar_w)
+            }
+        }
         .ZoomIn => {
             on(mut s, .ZoomIn, mut cmds)
             let _ = save_zoom_milli(s.ui_scale_milli)
@@ -9147,6 +9610,49 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
             stop_live_watch(mut s)
             stop_live_logs(mut s)
             on(mut s, .OnboardingUseDemo, mut cmds)
+        }
+        .PalettePick { ix } => {
+            let items = command_palette_items(s)
+            let kind = if ix < items.len() { items[ix].kind } else { PaletteKind.AllNamespaces }
+            let target = if ix < items.len() { items[ix].ix } else { std.u64.MAX }
+            if kind is .Cluster {
+                s.palette_open = false
+                s.palette_query = ""
+                s.palette_ix = 0u64
+                if s.source is .Live && s.mode is .Workspace {
+                    switch_live_context(mut s, target, mut cmds)
+                } else {
+                    on(mut s, .PickCluster { ix: target }, mut cmds)
+                }
+            } else {
+                let is_resource = ix < items.len() && kind is .Resource
+                on(mut s, .PalettePick { ix }, mut cmds)
+                if is_resource && s.source is .Live && s.mode is .Workspace && s.details.len() > 0u64 {
+                    live_top_detail_load(mut s, mut cmds)
+                }
+            }
+        }
+        .PaletteConfirm => {
+            let items = command_palette_items(s)
+            let ix = if s.palette_ix < items.len() { s.palette_ix } else if !items.is_empty() { items.len() - 1u64 } else { std.u64.MAX }
+            let kind = if ix < items.len() { items[ix].kind } else { PaletteKind.AllNamespaces }
+            let target = if ix < items.len() { items[ix].ix } else { std.u64.MAX }
+            if kind is .Cluster {
+                s.palette_open = false
+                s.palette_query = ""
+                s.palette_ix = 0u64
+                if s.source is .Live && s.mode is .Workspace {
+                    switch_live_context(mut s, target, mut cmds)
+                } else {
+                    on(mut s, .PickCluster { ix: target }, mut cmds)
+                }
+            } else {
+                let is_resource = ix < items.len() && kind is .Resource
+                on(mut s, .PaletteConfirm, mut cmds)
+                if is_resource && s.source is .Live && s.mode is .Workspace && s.details.len() > 0u64 {
+                    live_top_detail_load(mut s, mut cmds)
+                }
+            }
         }
         other => on(mut s, move other, mut cmds)
     }
@@ -9610,12 +10116,54 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.selected = .None
             s.confirm_delete = false
         }
+        .OpenCommandPalette => {
+            open_command_palette(mut s, .Commands, mut cmds)
+        }
+        .OpenClusterPalette => {
+            open_command_palette(mut s, .Clusters, mut cmds)
+        }
+        .CloseCommandPalette => {
+            s.palette_open = false
+            s.palette_query = ""
+            s.palette_ix = 0u64
+        }
+        .PaletteQueryChanged { text } => {
+            s.palette_query = move text
+            s.palette_ix = 0u64
+        }
+        .PaletteMove { down } => {
+            let items = command_palette_items(s)
+            let n = items.len()
+            if n == 0u64 {
+                s.palette_ix = 0u64
+            } else if down {
+                s.palette_ix = if s.palette_ix + 1u64 >= n { 0u64 } else { s.palette_ix + 1u64 }
+            } else {
+                s.palette_ix = if s.palette_ix == 0u64 { n - 1u64 } else { s.palette_ix - 1u64 }
+            }
+        }
+        .PaletteConfirm => {
+            let items = command_palette_items(s)
+            if !items.is_empty() {
+                let ix = if s.palette_ix < items.len() { s.palette_ix } else { items.len() - 1u64 }
+                palette_pick(mut s, ix, mut cmds)
+            }
+        }
+        .PalettePick { ix } => {
+            palette_pick(mut s, ix, mut cmds)
+        }
         .ClearSearch => {
             s.query = ""
             s.selected = .None
         }
-        .ToggleSort => {
-            s.sort_desc = !s.sort_desc
+        .SortBy { col } => {
+            if s.sort_col == col {
+                s.sort_desc = !s.sort_desc
+            } else {
+                s.sort_col = col
+                s.sort_desc = default_sort_desc(col)
+            }
+            s.selected = .None
         }
         .SelectResource { ix } => {
             s.selected = .Some(ix)
@@ -9767,6 +10315,7 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ReviewIssues => {
             s.query = ""
             record_nav(mut s, .Browse, .Applications, std.u64.MAX)
+            s.sort_col = .Status
             s.sort_desc = true
             s.cluster_menu = false
         }
@@ -10295,6 +10844,28 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ColumnHover { over } => {
             s.col_hover = over
         }
+        .SidebarDrag { phase, dx, max_w } => {
+            let upper = std.f32.max(max_w, SIDEBAR_WIDTH_MIN)
+            if phase == 0u8 {
+                s.sidebar_drag_active = true
+                s.sidebar_drag_start_w = std.f32.clamp(s.sidebar_w, SIDEBAR_WIDTH_MIN, upper)
+                s.sidebar_w = s.sidebar_drag_start_w
+            } else if s.sidebar_drag_active {
+                if phase == 1u8 {
+                    s.sidebar_w = std.f32.clamp(s.sidebar_drag_start_w + dx, SIDEBAR_WIDTH_MIN, upper)
+                } else if phase == 2u8 {
+                    s.sidebar_drag_active = false
+                    s.sidebar_hover = false
+                } else {
+                    s.sidebar_w = s.sidebar_drag_start_w
+                    s.sidebar_drag_active = false
+                    s.sidebar_hover = false
+                }
+            }
+        }
+        .SidebarHover { over } => {
+            s.sidebar_hover = over
+        }
         .HoverTip { text, x, y } => {
             s.hover_tip_text = move text
             s.hover_tip_x = x
@@ -10429,7 +11000,7 @@ fn run_desktop(move boot: AppState) -> u8 needs { ui.WindowHost, ui.desktop.Host
                         })
                     }
                     let browsing = s.mode is .Workspace && s.screen is .Browse && s.details.len() == 0u64
-                    let want_resize_cursor = browsing && (s.col_hover || s.col_drag_active)
+                    let want_resize_cursor = s.sidebar_hover || s.sidebar_drag_active || (browsing && (s.col_hover || s.col_drag_active))
                     if want_resize_cursor != applied_resize_cursor {
                         applied_resize_cursor = want_resize_cursor
                         let _ = r.with_window(ui.app.MAIN, |mut win| {

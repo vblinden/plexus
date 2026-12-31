@@ -63,6 +63,15 @@ pub struct LiveSnapshot {
     pub ns_mem_mi: Vec<f32>
 }
 
+pub const SIDEBAR_WIDTH_DEFAULT: f32 = 396.0
+pub const SIDEBAR_WIDTH_MIN: f32 = 280.0
+pub const SIDEBAR_WIDTH_MAX: f32 = 640.0
+
+pub fn clamp_sidebar_width(w: f32) -> f32 {
+    if !std.f32.is_finite(w) { return SIDEBAR_WIDTH_DEFAULT }
+    std.f32.clamp(w, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX)
+}
+
 @derive(std.Json)
 pub struct PersistedSettings {
     /// Legacy single-path field kept for backward compatibility with older settings.json files.
@@ -73,6 +82,7 @@ pub struct PersistedSettings {
     pub zoom_milli: u64 = 1000u64
     pub window_w: f32 = 1480.0
     pub window_h: f32 = 1000.0
+    pub sidebar_w: f32 = 396.0
     pub col_widths: Vec<f32> = []
 }
 
@@ -3998,6 +4008,7 @@ fn sanitize_settings(move p: PersistedSettings) -> PersistedSettings {
     out.zoom_milli = clamp_zoom_milli(out.zoom_milli)
     out.window_w = clamp_window_dim(out.window_w, 1480.0, 900.0, 6000.0)
     out.window_h = clamp_window_dim(out.window_h, 1000.0, 600.0, 4000.0)
+    out.sidebar_w = clamp_sidebar_width(out.sidebar_w)
     out.col_widths = normalize_col_widths(out.col_widths)
     out
 }
@@ -4081,6 +4092,12 @@ pub fn save_window_size(w: f32, h: f32) -> Result<(), str> needs { std.sys.Fs, s
 pub fn save_col_widths(widths: Vec<f32>) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
     let cfg = load_persisted_settings()
     cfg.col_widths = normalize_col_widths(widths)
+    write_persisted(settings_file_path(), cfg)
+}
+
+pub fn save_sidebar_width(width: f32) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let cfg = load_persisted_settings()
+    cfg.sidebar_w = clamp_sidebar_width(width)
     write_persisted(settings_file_path(), cfg)
 }
 

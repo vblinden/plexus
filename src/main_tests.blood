@@ -1920,7 +1920,7 @@ test "ui: Cmd+, opens settings with kubeconfig list and remove controls, Escape 
     assert w.rect_of(content.child("settings_content_head").child("settings_close")) is .Some(_)
     let body = content.child("settings_body")
     assert w.rect_of(body.child("settings_foot").child("settings_actions").child("settings_add")) is .Some(_)
-    assert w.rect_of(body.child("settings_foot").child("settings_actions").child("settings_done")) is .Some(_)
+    assert w.rect_of(body.child("settings_foot").child("settings_actions").child("settings_done")) is .None
     let list = body.child("settings_scroll").child("settings_list")
     assert w.rect_of(list.child("settings_file").index(0u64).child("settings_remove")) is .Some(_)
     assert w.rect_of(list.child("settings_file").index(1u64).child("settings_remove")) is .Some(_)
@@ -1929,12 +1929,15 @@ test "ui: Cmd+, opens settings with kubeconfig list and remove controls, Escape 
     w.input_with(mut s, .Activate { id: tabs.index(1u64) }, draw, test_on)
     assert s.settings_section == 1u64
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    assert w.rect_of(content.child("settings_body").child("kubectl_card").child("kubectl_actions").child("kubectl_choose")) is .Some(_)
+    assert w.rect_of(content.child("settings_body").child("settings_foot").child("settings_actions").child("kubectl_choose")) is .Some(_)
+    assert w.rect_of(content.child("settings_body").child("kubectl_card").child("kubectl_row")) is .Some(_)
     w.input_with(mut s, .Activate { id: tabs.index(2u64) }, draw, test_on)
     assert s.settings_section == 2u64
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let zoom_in = content.child("settings_body").child("zoom_card").child("zoom_row").child("zoom_controls").child("zoom_in")
     assert w.rect_of(zoom_in) is .Some(_)
+    assert w.rect_of(content.child("settings_body").child("window_card")) is .None
+    assert w.rect_of(content.child("settings_body").child("settings_foot").child("settings_actions").child("zoom_reset")) is .Some(_)
     let before_zoom = s.ui_scale_milli
     w.input_with(mut s, .Activate { id: zoom_in }, draw, test_on)
     assert s.ui_scale_milli > before_zoom
@@ -1958,8 +1961,8 @@ test "ui: Cmd+, opens settings with kubeconfig list and remove controls, Escape 
     w.input_with(mut s, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, test_on)
     assert s.settings_open && s.settings_section == 0u64
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let done = ui.key("root").child("settings_layer").child("center").child("panel").child("settings_content").child("settings_body").child("settings_foot").child("settings_actions").child("settings_done")
-    w.input_with(mut s, .Activate { id: done }, draw, test_on)
+    let close = ui.key("root").child("settings_layer").child("center").child("panel").child("settings_content").child("settings_content_head").child("settings_close")
+    w.input_with(mut s, .Activate { id: close }, draw, test_on)
     assert !s.settings_open
 }
 
@@ -2169,6 +2172,7 @@ test "ui: live detail exposes scale and port forward actions with working prompt
     let fpanel = ui.key("root").child("forwards_layer").child("center").child("panel")
     let row = fpanel.child("forwards_scroll").child("forwards_list").child("forward_row").index(0u64)
     assert w.rect_of(row.child("forward_stop")) is .Some(_)
+    assert w.rect_of(fpanel.child("forwards_foot")) is .None
     send(mut s, .CloseForwards)
     assert !s.forwards_open
 }
@@ -2231,5 +2235,274 @@ test "kubectl override persists, validates, and clears" {
         assert apply_kubectl_override(mut s, "").is_ok()
         assert s.kubectl_path.is_empty()
         assert load_persisted_settings().kubectl_path.is_empty()
+    }
+}
+
+test "command palette lists and filters namespaces, navigation, and resources" {
+    let s = initial_state()
+    let all = command_palette_items(s)
+    assert all.len() > s.namespaces.len() + 5u64
+
+    let q = initial_state()
+    q.palette_query = "shop"
+    let shop = command_palette_items(q)
+    assert !shop.is_empty()
+    assert shop[0u64].kind is .Namespace && shop[0u64].label == "shop"
+    let has_web = false
+    for item in command_palette_items(q) {
+        if item.kind is .Resource && item.label == "web" {
+            has_web = true
+        }
+    }
+    assert has_web
+
+    let u = initial_state()
+    u.palette_query = "util"
+    let util = command_palette_items(u)
+    assert !util.is_empty() && util[0u64].kind is .Screen && util[0u64].label == "Utilization"
+
+    let none = initial_state()
+    none.palette_query = "zzzz-no-match"
+    assert command_palette_items(none).is_empty()
+}
+
+test "command palette selection navigates to namespaces, resources, screens, and settings" {
+    let s = initial_state()
+    send(mut s, .OpenCommandPalette)
+    assert s.palette_open
+    s.palette_query = "shop"
+    let shop_items = command_palette_items(s)
+    let mut_shop_ix = 0u64
+    for i in 0..shop_items.len() {
+        if shop_items[i].kind is .Namespace && shop_items[i].label == "shop" {
+            mut_shop_ix = i
+        }
+    }
+    send(mut s, .PalettePick { ix: mut_shop_ix })
+    assert !s.palette_open && s.ns_ix == 5u64 && s.screen is .Browse
+
+    send(mut s, .OpenCommandPalette)
+    s.palette_query = "web"
+    let web_items = command_palette_items(s)
+    let mut_web_ix = std.u64.MAX
+    for i in 0..web_items.len() {
+        if web_items[i].kind is .Resource && web_items[i].label == "web" {
+            mut_web_ix = i
+            break
+        }
+    }
+    assert mut_web_ix < web_items.len()
+    send(mut s, .PalettePick { ix: mut_web_ix })
+    assert !s.palette_open && s.details.len() == 1u64 && s.details[0u64].name == "web"
+    assert s.ns_ix == 5u64
+
+    send(mut s, .OpenCommandPalette)
+    s.palette_query = "util"
+    send(mut s, .PaletteConfirm)
+    assert !s.palette_open && s.screen is .Utilization && s.details.is_empty()
+
+    send(mut s, .OpenCommandPalette)
+    s.palette_query = "settings"
+    let settings_items = command_palette_items(s)
+    let mut_settings_ix = std.u64.MAX
+    for i in 0..settings_items.len() {
+        if settings_items[i].kind is .Settings {
+            mut_settings_ix = i
+        }
+    }
+    send(mut s, .PalettePick { ix: mut_settings_ix })
+    assert !s.palette_open && s.settings_open
+}
+
+test "ui: Cmd+K opens command palette, filters, navigates, and closes with Escape" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.palette_open && s.palette_query.is_empty()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let panel = ui.key("root").child("command_palette_layer").child("center").child("panel")
+    assert w.rect_of(panel.child("palette_search").child("field")) is .Some(_)
+    assert w.rect_of(panel.child("palette_list").child("palette_row").index(0u64)) is .Some(_)
+
+    for ch in "shop".chars() {
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch } }, draw, test_on)
+    }
+    assert s.palette_query == "shop" && s.palette_ix == 0u64
+    w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, test_on)
+    assert !s.palette_open && s.ns_ix == 5u64
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.palette_open && s.palette_query.is_empty()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, ui.Input.Key { key: .Down, mods: ui.Mods {} }, draw, test_on)
+    assert s.palette_query.is_empty()
+    assert s.palette_ix == 1u64
+    w.input_with(mut s, ui.Input.Key { key: .Up, mods: ui.Mods {} }, draw, test_on)
+    assert s.palette_ix == 0u64
+    w.input_with(mut s, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, test_on)
+    assert !s.palette_open
+}
+
+test "cluster palette lists all clusters, filters by server, and switches clusters" {
+    let s = initial_state()
+    s.clusters = [
+        Cluster { name: "rancher", context: "rancher", connected: false, version: "", nodes: 0u64, prefix: "", server: "https://newrancher.transip.us", is_live: true },
+        Cluster { name: "wshop", context: "wshop", connected: true, version: "v1.33.12", nodes: 9u64, prefix: "", server: "https://wshop.example", is_live: true },
+        Cluster { name: "uxd", context: "uxd", connected: false, version: "", nodes: 0u64, prefix: "", server: "https://rancher.transip.us/k8s/clusters/c-1", is_live: true }
+    ]
+    s.cluster_ix = 1u64
+    send(mut s, .OpenClusterPalette)
+    assert s.palette_open && s.palette_mode is .Clusters
+    let all = command_palette_items(s)
+    assert all.len() == 3u64
+    assert all[0u64].kind is .Cluster && all[0u64].label == "rancher"
+    assert all[1u64].label == "wshop" && all[1u64].group == "Current"
+    assert all[1u64].detail.contains("v1.33.12") && all[1u64].detail.contains("9 nodes")
+
+    s.palette_query = "newrancher.transip"
+    let by_server = command_palette_items(s)
+    assert by_server.len() == 1u64 && by_server[0u64].label == "rancher"
+
+    s.palette_query = "wshop"
+    let by_name = command_palette_items(s)
+    assert by_name.len() == 1u64 && by_name[0u64].label == "wshop"
+    send(mut s, .PalettePick { ix: 0u64 })
+    assert !s.palette_open && s.cluster_ix == 1u64
+
+    send(mut s, .OpenClusterPalette)
+    s.palette_query = "rancher"
+    let pick = command_palette_items(s)
+    assert pick[0u64].label == "rancher"
+    send(mut s, .PaletteConfirm)
+    assert !s.palette_open && s.cluster_ix == 0u64 && s.screen is .Browse
+}
+
+test "ui: Cmd+P opens the cluster picker and switches with Enter" {
+    let s = initial_state()
+    s.clusters = [
+        Cluster { name: "rancher", context: "rancher", connected: true, version: "", nodes: 0u64, prefix: "", server: "https://newrancher.transip.us", is_live: true },
+        Cluster { name: "wshop", context: "wshop", connected: false, version: "", nodes: 0u64, prefix: "", server: "https://wshop.example", is_live: true }
+    ]
+    s.cluster_ix = 0u64
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 'p' }, mods: ui.Mods { cmd: true } }, draw, test_on)
+    assert s.palette_open && s.palette_mode is .Clusters
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let panel = ui.key("root").child("command_palette_layer").child("center").child("panel")
+    assert w.rect_of(panel.child("palette_list").child("palette_row").index(0u64)) is .Some(_)
+    assert w.rect_of(panel.child("palette_list").child("palette_row").index(1u64)) is .Some(_)
+    for ch in "wshop".chars() {
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch } }, draw, test_on)
+    }
+    assert s.palette_query == "wshop"
+    w.input_with(mut s, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw, test_on)
+    assert !s.palette_open && s.cluster_ix == 1u64
+}
+
+test "table headers sort by column with toggled direction" {
+    let s = initial_state()
+    assert s.sort_col is .Status && s.sort_desc
+    send(mut s, .SortBy { col: .Cpu })
+    assert s.sort_col is .Cpu && s.sort_desc
+    let cpu_desc = visible_sorted(s.resources, s.namespaces, true, std.u64.MAX, "", s.sort_col, s.sort_desc)
+    assert s.resources[cpu_desc[0u64]].name == "web"
+    send(mut s, .SortBy { col: .Cpu })
+    assert s.sort_col is .Cpu && !s.sort_desc
+    let cpu_asc = visible_sorted(s.resources, s.namespaces, true, std.u64.MAX, "", s.sort_col, s.sort_desc)
+    assert s.resources[cpu_asc[cpu_asc.len() - 1u64]].name == "web"
+
+    send(mut s, .SortBy { col: .Mem })
+    assert s.sort_col is .Mem && s.sort_desc
+    let mem_desc = visible_sorted(s.resources, s.namespaces, true, std.u64.MAX, "", s.sort_col, s.sort_desc)
+    assert s.resources[mem_desc[0u64]].name == "db"
+
+    send(mut s, .SortBy { col: .Name })
+    assert s.sort_col is .Name && !s.sort_desc
+    let name_asc = visible_sorted(s.resources, s.namespaces, true, std.u64.MAX, "", s.sort_col, s.sort_desc)
+    assert s.resources[name_asc[0u64]].name == "broken"
+    send(mut s, .SortBy { col: .Name })
+    let name_desc = visible_sorted(s.resources, s.namespaces, true, std.u64.MAX, "", s.sort_col, s.sort_desc)
+    assert s.resources[name_desc[0u64]].name == "web"
+
+    send(mut s, .SortBy { col: .Pods })
+    assert s.sort_col is .Pods && s.sort_desc
+    let pods_desc = visible_sorted(s.resources, s.namespaces, true, std.u64.MAX, "", s.sort_col, s.sort_desc)
+    assert s.resources[pods_desc[0u64]].name == "web"
+}
+
+test "ui: clicking a table header sorts by CPU and toggles direction" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let header = ui.key("root").child("shell").child("main").child("browse").child("table_header_wrap").child("table_header")
+    let cpu_label = header.child("h_cpu").child("label_row")
+    let r = match w.rect_of(cpu_label) { .Some(x) => x, .None => { assert false; return } }
+    let x = r.x + r.w * 0.5f32
+    let y = r.y + r.h * 0.5f32
+    w.input_with(mut s, .Move { x, y }, draw, test_on)
+    w.input_with(mut s, .Down { x, y }, draw, test_on)
+    w.input_with(mut s, .Up { x, y }, draw, test_on)
+    assert s.sort_col is .Cpu && s.sort_desc
+    w.input_with(mut s, .Move { x, y }, draw, test_on)
+    w.input_with(mut s, .Down { x, y }, draw, test_on)
+    w.input_with(mut s, .Up { x, y }, draw, test_on)
+    assert s.sort_col is .Cpu && !s.sort_desc
+}
+
+test "sidebar width clamps and drag messages resize and cancel" {
+    let s = initial_state()
+    assert (s.sidebar_w - 396.0).abs() < 0.001
+    assert (sidebar_max_w(1480.0) - 640.0).abs() < 0.001
+    assert (sidebar_max_w(900.0) - 375.0).abs() < 0.001
+    send(mut s, .SidebarDrag { phase: 0u8, dx: 0.0, max_w: 640.0 })
+    assert s.sidebar_drag_active && (s.sidebar_drag_start_w - 396.0).abs() < 0.001
+    send(mut s, .SidebarDrag { phase: 1u8, dx: 1000.0, max_w: 640.0 })
+    assert (s.sidebar_w - 640.0).abs() < 0.001
+    send(mut s, .SidebarDrag { phase: 1u8, dx: -1000.0, max_w: 640.0 })
+    assert (s.sidebar_w - 280.0).abs() < 0.001
+    send(mut s, .SidebarDrag { phase: 2u8, dx: 0.0, max_w: 640.0 })
+    assert !s.sidebar_drag_active
+
+    send(mut s, .SidebarDrag { phase: 0u8, dx: 0.0, max_w: 640.0 })
+    send(mut s, .SidebarDrag { phase: 1u8, dx: 80.0, max_w: 640.0 })
+    assert (s.sidebar_w - 360.0).abs() < 0.001
+    send(mut s, .SidebarDrag { phase: 3u8, dx: 80.0, max_w: 640.0 })
+    assert !s.sidebar_drag_active && (s.sidebar_w - 280.0).abs() < 0.001
+}
+
+test "ui: dragging the sidebar divider resizes the sidebar and shows resize cursor intent" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(512u64, 1480.0, 1000.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let divider = ui.key("root").child("shell").child("shell_divider").child("divider_row")
+    let r = match w.rect_of(divider) { .Some(x) => x, .None => { assert false; return } }
+    let x = r.x + r.w * 0.5f32
+    let y = r.y + 300.0f32
+    let start_w = s.sidebar_w
+    w.input_with(mut s, .Move { x, y }, draw, test_on)
+    assert s.sidebar_hover
+    w.input_with(mut s, .Down { x, y }, draw, test_on)
+    assert s.sidebar_drag_active
+    w.input_with(mut s, .Move { x: x + 60.0, y }, draw, test_on)
+    assert s.sidebar_w > start_w + 40.0
+    w.input_with(mut s, .Up { x: x + 60.0, y }, draw, test_on)
+    assert !s.sidebar_drag_active && !s.sidebar_hover
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let sb = ui.key("root").child("shell").child("sidebar")
+    match w.rect_of(sb) {
+        .Some(rect) => assert (rect.w - s.sidebar_w).abs() < 1.0
+        .None => assert false
     }
 }

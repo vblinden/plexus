@@ -7,6 +7,8 @@ Plexus is a Kubernetes workspace inspired by [Infra](https://infra.app/), design
 
 ## Features
 
+- **Command palette** — press `⌘K` to search namespaces, resources, screens, and settings, or `⌘P` to switch clusters, then move with ↑/↓ and jump there with Enter.
+- **Sortable, resizable workspace** — click any table header to sort ascending or descending, drag column separators or the sidebar edge, and keep the layout between launches.
 - **Live cluster inventory** — watch-driven updates for built-in Kubernetes resources, Secrets metadata only, and listable namespaced CRDs, with status inference and graceful RBAC fallbacks.
 - **Resource detail pages** — Overview, Logs, Events, and YAML tabs with nested Pod detail, labels/annotations, bound Services/Ingresses/Config Maps/PVCs, and pod/container tables.
 - **Streaming logs** — persistent `kubectl logs --follow` tailing with timestamps stripped for display, automatic reconnect with `--since-time`, overlap dedupe, search, selection, and copy.
@@ -18,7 +20,7 @@ Plexus is a Kubernetes workspace inspired by [Infra](https://infra.app/), design
 - **Bundled kubectl** — `Plexus.app` ships a pinned kubectl binary as a fallback, with a Settings → kubectl override and `PLEXUS_KUBECTL` environment precedence.
 - **Resilient live workspace** — connection-loss detection with retry banner, detached background refreshes, connecting loader, context switching, and local settings persistence.
 - **Self-update** — GitHub Releases checks with an in-app Update button for packaged builds.
-- **Native details** — bundled OpenMono mono typeface, Lucide vector icons, selectable text, zoom controls, and resizable remembered table columns.
+- **Native details** — bundled OpenMono mono typeface, Lucide vector icons, selectable text, and zoom controls.
 
 ## Screenshots
 

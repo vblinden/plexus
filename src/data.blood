@@ -316,12 +316,55 @@ fn app_kind_rank(kind: str) -> u64 {
     }
 }
 
-priv fn visible(
+@derive(Copy, Eq)
+pub enum SortColumn {
+    Name
+    Kind
+    Namespace
+    Pods
+    Cpu
+    Mem
+    Status
+}
+
+pub fn default_sort_desc(col: SortColumn) -> bool {
+    match col {
+        SortColumn.Name | SortColumn.Kind | SortColumn.Namespace => false,
+        SortColumn.Pods | SortColumn.Cpu | SortColumn.Mem | SortColumn.Status => true,
+    }
+}
+
+fn pods_ready(text: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        n = n * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    n
+}
+
+fn f32_cmp(a: f32, b: f32) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn resource_cpu_sort(r: Resource) -> f32 {
+    if r.cpu_m > 0.0 { r.cpu_m } else { r.cpu_fill * 1_000.0 }
+}
+
+fn resource_mem_sort(r: Resource) -> f32 {
+    if r.mem_mi > 0.0 { r.mem_mi } else { r.mem_fill * 1_024.0 }
+}
+
+pub fn visible_sorted(
     resources: Vec<Resource>,
     namespaces: Vec<str>,
     apps_only: bool,
     ns_ix: u64,
     query: str,
+    sort_col: SortColumn,
     sort_desc: bool,
 ) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -340,20 +383,39 @@ priv fn visible(
     }
 
     out.sort_by(|a: u64, b: u64| -> std.Ordering {
-        let sa = status_rank(resources[a].status)
-        let sb = status_rank(resources[b].status)
-        let by_status: std.Ordering = if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
-        let ordered = if sort_desc && by_status != .Equal { by_status.reverse() } else { by_status }
+        let ra = resources[a]
+        let rb = resources[b]
+        let primary: std.Ordering = match sort_col {
+            .Name => std.text.cmp(ra.name, rb.name),
+            .Kind => std.text.cmp(ra.kind, rb.kind),
+            .Namespace => std.text.cmp(ra.ns, rb.ns),
+            .Pods => std.Ord.cmp(pods_ready(ra.pods), pods_ready(rb.pods)),
+            .Cpu => f32_cmp(resource_cpu_sort(ra), resource_cpu_sort(rb)),
+            .Mem => f32_cmp(resource_mem_sort(ra), resource_mem_sort(rb)),
+            .Status => std.Ord.cmp(status_rank(ra.status), status_rank(rb.status)),
+        }
+        let ordered = if sort_desc && primary != .Equal { primary.reverse() } else { primary }
         if ordered != .Equal { return ordered }
         if apps_only {
-            let ka = app_kind_rank(resources[a].kind)
-            let kb = app_kind_rank(resources[b].kind)
+            let ka = app_kind_rank(ra.kind)
+            let kb = app_kind_rank(rb.kind)
             if ka < kb { return .Less }
             if ka > kb { return .Greater }
         }
         if a < b { .Less } else if a > b { .Greater } else { .Equal }
     })
     out
+}
+
+priv fn visible(
+    resources: Vec<Resource>,
+    namespaces: Vec<str>,
+    apps_only: bool,
+    ns_ix: u64,
+    query: str,
+    sort_desc: bool,
+) -> Vec<u64> {
+    visible_sorted(resources, namespaces, apps_only, ns_ix, query, .Status, sort_desc)
 }
 
 pub fn cluster_failed_apps(resources: Vec<Resource>) -> u64 {
