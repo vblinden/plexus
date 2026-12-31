@@ -3,7 +3,7 @@
   Plexus
 </h1>
 
-Plexus is a native macOS Kubernetes workspace inspired by [Infra](https://infra.app/). It connects to real clusters through your kubeconfig and `kubectl`: browse workloads across all namespaces, inspect resources with live metrics, logs, events, and YAML, open a shell or edit YAML in an embedded terminal, scale workloads, forward ports, and manage merged kubeconfig files from Settings. A fully offline demo cluster is included for exploring without a cluster.
+Plexus is a Kubernetes workspace inspired by [Infra](https://infra.app/), designed for macOS, Windows, and Linux. It connects to real clusters through your kubeconfig and `kubectl`: browse workloads across all namespaces, inspect resources with live metrics, logs, events, and YAML, open a shell or edit YAML in an embedded terminal, scale workloads, forward ports, and manage merged kubeconfig files from Settings. A fully offline demo cluster is included for exploring without a cluster.
 
 ## Features
 
@@ -14,7 +14,8 @@ Plexus is a native macOS Kubernetes workspace inspired by [Infra](https://infra.
 - **Embedded terminal drawer** — Open Shell and Edit YAML run in a bottom-third tabbed terminal with copy/paste, scrollback, links, minimize/maximize, and drag-free tab switching.
 - **Kubernetes actions** — restart, trigger CronJobs, scale Deployments/StatefulSets/ReplicaSets, delete resources with confirmation, and port-forward Pods/Services/workloads with a sidebar manager.
 - **Utilization dashboard** — CPU, memory, pod allocation, node readiness, namespace usage, and cluster health cards for live and demo clusters.
-- **Merged kubeconfigs and Settings** — press `⌘,` to add, remove, and drag-reorder kubeconfig files merged in order via `$KUBECONFIG`, plus Appearance, Shortcuts, and About sections.
+- **Merged kubeconfigs and Settings** — press `⌘,` to add, remove, and drag-reorder kubeconfig files merged in order via `$KUBECONFIG`, choose a custom kubectl binary or use the bundled one, and configure Appearance, Shortcuts, and About.
+- **Bundled kubectl** — `Plexus.app` ships a pinned kubectl binary as a fallback, with a Settings → kubectl override and `PLEXUS_KUBECTL` environment precedence.
 - **Resilient live workspace** — connection-loss detection with retry banner, detached background refreshes, connecting loader, context switching, and local settings persistence.
 - **Self-update** — GitHub Releases checks with an in-app Update button for packaged builds.
 - **Native details** — bundled OpenMono mono typeface, Lucide vector icons, selectable text, zoom controls, and resizable remembered table columns.

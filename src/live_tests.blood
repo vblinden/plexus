@@ -667,6 +667,31 @@ test "packaged app font path points at Contents/Resources" {
     assert bundled_openmono_path("").is_empty()
 }
 
+test "bundled kubectl path points at Contents/Resources and resolution follows precedence" {
+    assert bundled_kubectl_path("/Applications/Plexus.app/Contents/MacOS/plexus") == "/Applications/Plexus.app/Contents/Resources/kubectl"
+    assert bundled_kubectl_path("").is_empty()
+    assert resolve_kubectl_program("/env/kubectl", "/user/kubectl", "/app/kubectl", true) == "/env/kubectl"
+    assert resolve_kubectl_program("", "/user/kubectl", "/app/kubectl", true) == "/user/kubectl"
+    assert resolve_kubectl_program("", "", "/app/kubectl", true) == "/app/kubectl"
+    assert resolve_kubectl_program("", "", "/app/kubectl", false) == "kubectl"
+    assert resolve_kubectl_program("", "", "", false) == "kubectl"
+}
+
+test "kubectl override persists in settings and is read by kubectl_program" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-kubectl-path")
+        std.sys.Env.Test.unset("PLEXUS_KUBECTL")
+        assert kubectl_program() == "kubectl"
+        assert save_kubectl_path("/opt/homebrew/bin/kubectl").is_ok()
+        assert load_persisted_settings().kubectl_path == "/opt/homebrew/bin/kubectl"
+        assert kubectl_program() == "/opt/homebrew/bin/kubectl"
+        std.sys.Env.Test.set("PLEXUS_KUBECTL", "/env/kubectl")
+        assert kubectl_program() == "/env/kubectl"
+        assert save_kubectl_path("").is_ok()
+        assert load_persisted_settings().kubectl_path.is_empty()
+    }
+}
+
 test "openmono font spec uses the bundled asset, then family name, with env override" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess } {
         std.sys.Env.Test.unset("PLEXUS_MONO_FONT")

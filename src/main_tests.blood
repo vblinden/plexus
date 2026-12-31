@@ -1523,7 +1523,7 @@ test "update check surfaces a newer release in the top-right button" {
         assert w.rect_of(btn.child("label")) is .Some(_)
 
         // A release that is not newer clears the button.
-        set_update_outcome(rec, UpdateOutcome { kind: 0u64, version: "v0.2.0", url: "https://example.test/Plexus.app.zip" })
+        set_update_outcome(rec, UpdateOutcome { kind: 0u64, version: "v${APP_VERSION}", url: "https://example.test/Plexus.app.zip" })
         let check_cmds = ui.Cmds.new<Msg>()
         check_for_updates(mut s, mut check_cmds)
         let clear_cmds = ui.Cmds.new<Msg>()
@@ -1558,7 +1558,7 @@ test "boot and periodic update checks start automatically and skip stale timers"
         let gen1 = s.update_timer_gen
         assert gen1 > 0u64
         // Finish the first check with a non-newer release.
-        set_update_outcome(rec, UpdateOutcome { kind: 0u64, version: "0.2.0", url: "" })
+        set_update_outcome(rec, UpdateOutcome { kind: 0u64, version: "${APP_VERSION}", url: "" })
         let poll_cmds = ui.Cmds.new<Msg>()
         poll_update_worker(mut s, mut poll_cmds)
         assert !s.update_checking
@@ -1915,6 +1915,7 @@ test "ui: Cmd+, opens settings with kubeconfig list and remove controls, Escape 
     assert w.rect_of(tabs.index(1u64)) is .Some(_)
     assert w.rect_of(tabs.index(2u64)) is .Some(_)
     assert w.rect_of(tabs.index(3u64)) is .Some(_)
+    assert w.rect_of(tabs.index(4u64)) is .Some(_)
     let content = panel.child("settings_content")
     assert w.rect_of(content.child("settings_content_head").child("settings_close")) is .Some(_)
     let body = content.child("settings_body")
@@ -1928,17 +1929,21 @@ test "ui: Cmd+, opens settings with kubeconfig list and remove controls, Escape 
     w.input_with(mut s, .Activate { id: tabs.index(1u64) }, draw, test_on)
     assert s.settings_section == 1u64
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(content.child("settings_body").child("kubectl_card").child("kubectl_actions").child("kubectl_choose")) is .Some(_)
+    w.input_with(mut s, .Activate { id: tabs.index(2u64) }, draw, test_on)
+    assert s.settings_section == 2u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     let zoom_in = content.child("settings_body").child("zoom_card").child("zoom_row").child("zoom_controls").child("zoom_in")
     assert w.rect_of(zoom_in) is .Some(_)
     let before_zoom = s.ui_scale_milli
     w.input_with(mut s, .Activate { id: zoom_in }, draw, test_on)
     assert s.ui_scale_milli > before_zoom
-    w.input_with(mut s, .Activate { id: tabs.index(2u64) }, draw, test_on)
-    assert s.settings_section == 2u64
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    assert w.rect_of(content.child("settings_body").child("settings_shortcuts_scroll").child("shortcuts_card").child("shortcut_row").index(0u64)) is .Some(_)
     w.input_with(mut s, .Activate { id: tabs.index(3u64) }, draw, test_on)
     assert s.settings_section == 3u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(content.child("settings_body").child("settings_shortcuts_scroll").child("shortcuts_card").child("shortcut_row").index(0u64)) is .Some(_)
+    w.input_with(mut s, .Activate { id: tabs.index(4u64) }, draw, test_on)
+    assert s.settings_section == 4u64
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w.rect_of(content.child("settings_body").child("settings_about_scroll").child("about_content").child("about_card")) is .Some(_)
     w.input_with(mut s, .Activate { id: tabs.index(0u64) }, draw, test_on)
@@ -2208,4 +2213,23 @@ test "custom resource detail jobs and delete use the api resource name" {
     assert args.0[0u64] == "get" && args.0[1u64] == "applications.argoproj.io/shop-web" && args.0[2u64] == "-n" && args.0[3u64] == "shop"
     let builtin = live_detail_job_args("Deployment", "web", "shop", "")
     assert builtin.0[1u64] == "deployment/web"
+}
+
+
+test "kubectl override persists, validates, and clears" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PLEXUS_SETTINGS_DIR", "/tmp/plexus-kubectl-override")
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write("/tmp/custom-kubectl", [1u8])?
+        let s = initial_state()
+        assert apply_kubectl_override(mut s, "/tmp/missing-kubectl") is .Err(_)
+        assert s.kubectl_path.is_empty() && s.kubectl_error.is_empty()
+        assert apply_kubectl_override(mut s, "/tmp/custom-kubectl").is_ok()
+        assert s.kubectl_path == "/tmp/custom-kubectl"
+        let loaded = load_persisted_settings()
+        assert loaded.kubectl_path == "/tmp/custom-kubectl"
+        assert apply_kubectl_override(mut s, "").is_ok()
+        assert s.kubectl_path.is_empty()
+        assert load_persisted_settings().kubectl_path.is_empty()
+    }
 }

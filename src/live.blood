@@ -69,6 +69,7 @@ pub struct PersistedSettings {
     pub kubeconfig: str = ""
     pub kubeconfigs: Vec<str> = []
     pub context: str = ""
+    pub kubectl_path: str = ""
     pub zoom_milli: u64 = 1000u64
     pub window_w: f32 = 1480.0
     pub window_h: f32 = 1000.0
@@ -138,11 +139,38 @@ fn clip_error(text: str) -> str {
     clip_error_len(flat)
 }
 
-pub fn kubectl_program() -> str needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("PLEXUS_KUBECTL") is .Some(p) {
-        return p
+pub fn bundled_kubectl_path(exe: str) -> str {
+    if exe.is_empty() { return "" }
+    let macos = std.path.parent(exe) ?? ""
+    if macos.is_empty() { return "" }
+    let contents = std.path.parent(macos) ?? ""
+    if contents.is_empty() { return "" }
+    std.path.join(std.path.join(contents, "Resources"), "kubectl")
+}
+
+/// Resolves the kubectl executable: env override, then user setting, then bundled binary,
+/// then `kubectl` on PATH.
+pub fn resolve_kubectl_program(env_override: str, user_path: str, bundled_path: str, bundled_exists: bool) -> str {
+    let env_trim = env_override.trim()
+    if !env_trim.is_empty() {
+        return env_trim.clone()
+    }
+    let user_trim = user_path.trim()
+    if !user_trim.is_empty() {
+        return user_trim.clone()
+    }
+    if !bundled_path.is_empty() && bundled_exists {
+        return bundled_path.clone()
     }
     "kubectl"
+}
+
+pub fn kubectl_program() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let env_override = std.sys.Env.var_non_empty("PLEXUS_KUBECTL") ?? ""
+    let prefs = load_persisted_settings()
+    let bundled = bundled_kubectl_path(std.sys.Process.self_path() ?? "")
+    let bundled_exists = !bundled.is_empty() && (std.sys.Fs.exists(bundled) catch { std.sys.IoError { .. } => false })
+    resolve_kubectl_program(env_override, prefs.kubectl_path, bundled, bundled_exists)
 }
 
 /// Trims, drops empty entries, and dedupes kubeconfig paths while preserving order.
@@ -399,29 +427,7 @@ pub fn spawn_live_job(
     }
     remove_live_job(id)
     let script = live_job_script(program, kubeconfig, ctx, id, primary, secondary)
-    let cmd = std.sys.command("/bin/sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
-    let opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null
-        stdout: std.sys.Stream.Null
-        stderr: std.sys.Stream.Null
-        own_group: false
-        reset_sigpipe: true
-        detached: true
-    }
-    let child = std.sys.spawn_io(cmd, opts) catch {
-        std.sys.IoError { .. } => return .Err("Couldn't start kubectl.")
-    }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(_) => .Ok(()),
-        .Err(failed) => {
-            let f = failed
-            let c = f.child
-            std.sys.IoChild.abort(move c)
-            .Err("Couldn't start kubectl.")
-        }
-    }
+    spawn_detached_shell(script)
 }
 
 pub fn live_job_ready(id: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -537,29 +543,37 @@ pub fn log_stream_script(program: str, kubeconfig: str, ctx: str, id: u64, args:
 }
 
 fn spawn_detached_group_shell(script: str) -> Result<u32, str> needs { std.sys.Process } {
+    // The outer shell becomes the process-group leader (own_group), prints its pid, starts the
+    // real script in the background, and exits immediately. The background script is reparented
+    // to launchd and reaped there, while its process-group id remains the outer pid so stop
+    // actions can still `kill -TERM -<pgid>`.
+    let wrapped = "printf '%s' \"$$$$\"\n(\n${script}\n) < /dev/null > /dev/null 2>&1 &\n"
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, wrapped)
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null
-        stdout: std.sys.Stream.Null
-        stderr: std.sys.Stream.Null
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
         own_group: true
         reset_sigpipe: true
-        detached: true
+        detached: false
     }
     let child = std.sys.spawn_io(cmd, opts) catch {
         std.sys.IoError { .. } => return .Err("Couldn't start kubectl.")
     }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(pid) => .Ok(pid),
-        .Err(failed) => {
-            let f = failed
-            let c = f.child
-            std.sys.IoChild.abort(move c)
-            .Err("Couldn't start kubectl.")
-        }
+    let out = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { .. } => return .Err("Couldn't start kubectl.")
     }
+    let pid = std.text.parse_u64(out.stdout.trim().clone()) catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    if pid == 0u64 || pid > 4_294_967_295u64 {
+        return .Err("Couldn't start kubectl.")
+    }
+    .Ok(pid.to_u32())
 }
 
 pub fn spawn_log_stream(program: str, kubeconfig: str, ctx: str, id: u64, args: Vec<str>) -> Result<u32, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -1042,29 +1056,17 @@ pub fn remove_snapshot_job(id: u64) needs { std.sys.Fs, std.sys.Env } {
 }
 
 fn spawn_detached_shell(script: str) -> Result<(), str> needs { std.sys.Process } {
+    // Double-fork via a background subshell: the outer shell exits immediately and is reaped
+    // synchronously, while the inner job is adopted by launchd and reaped there.
+    let wrapped = "(\n${script}\n) < /dev/null > /dev/null 2>&1 &\n"
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
-    let opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null
-        stdout: std.sys.Stream.Null
-        stderr: std.sys.Stream.Null
-        own_group: false
-        reset_sigpipe: true
-        detached: true
-    }
-    let child = std.sys.spawn_io(cmd, opts) catch {
+    std.sys.arg(mut cmd, wrapped)
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { .. } => return .Err("Couldn't start kubectl.")
     }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(_) => .Ok(()),
-        .Err(failed) => {
-            let f = failed
-            let c = f.child
-            std.sys.IoChild.abort(move c)
-            .Err("Couldn't start kubectl.")
-        }
-    }
+    if exit_ok(out) { .Ok(()) } else { .Err("Couldn't start kubectl.") }
 }
 
 pub fn spawn_snapshot_job(program: str, kubeconfig: str, ctx: str, id: u64) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -3954,6 +3956,7 @@ fn sanitize_settings(move p: PersistedSettings) -> PersistedSettings {
     } else {
         out.kubeconfig = ""
     }
+    out.kubectl_path = out.kubectl_path.trim()
     out.zoom_milli = clamp_zoom_milli(out.zoom_milli)
     out.window_w = clamp_window_dim(out.window_w, 1480.0, 900.0, 6000.0)
     out.window_h = clamp_window_dim(out.window_h, 1000.0, 600.0, 4000.0)
@@ -4015,6 +4018,12 @@ pub fn save_settings_list(paths: Vec<str>, ctx: str, zoom_milli: u64) -> Result<
     }
     cfg.context = ctx.clone()
     cfg.zoom_milli = clamp_zoom_milli(zoom_milli)
+    write_persisted(settings_file_path(), cfg)
+}
+
+pub fn save_kubectl_path(path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let cfg = load_persisted_settings()
+    cfg.kubectl_path = path.trim()
     write_persisted(settings_file_path(), cfg)
 }
 

@@ -43,6 +43,17 @@ jobs:
           cp assets/AppIcon.icns dist/Plexus.app/Contents/Resources/AppIcon.icns
           cp assets/fonts/OpenMono-Regular.ttf dist/Plexus.app/Contents/Resources/OpenMono-Regular.ttf
           if [ -f assets/fonts/OFL.txt ]; then cp assets/fonts/OFL.txt dist/Plexus.app/Contents/Resources/OpenMono-OFL.txt; fi
+          KUBECTL_VERSION="v1.38.0"
+          case "$(uname -m)" in
+            arm64) KUBECTL_ARCH="arm64" ;;
+            *) KUBECTL_ARCH="amd64" ;;
+          esac
+          KUBECTL_URL="https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/darwin/${KUBECTL_ARCH}/kubectl"
+          curl -fsSL "$KUBECTL_URL" -o dist/Plexus.app/Contents/Resources/kubectl
+          curl -fsSL "${KUBECTL_URL}.sha256" -o dist/kubectl.sha256
+          printf '%s  %s\n' "$(cat dist/kubectl.sha256)" "dist/Plexus.app/Contents/Resources/kubectl" | shasum -a 256 -c -
+          chmod +x dist/Plexus.app/Contents/Resources/kubectl
+          curl -fsSL "https://raw.githubusercontent.com/kubernetes/kubernetes/${KUBECTL_VERSION}/LICENSE" -o dist/Plexus.app/Contents/Resources/kubectl-LICENSE.txt
           cat > dist/Plexus.app/Contents/Info.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

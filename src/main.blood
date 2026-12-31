@@ -215,6 +215,9 @@ pub struct AppState {
     settings_open: bool
     settings_error: str
     settings_section: u64
+    kubectl_path: str
+    kubectl_bundled: str
+    kubectl_error: str
     kube_drag_ix: u64
     kube_drag_to: u64
     contexts: Vec<KubeContext>
@@ -427,6 +430,8 @@ pub enum Msg {
     SettingsAddKubeconfig
     SettingsRemoveKubeconfig { ix: u64 }
     SettingsSection { ix: u64 }
+    SettingsChooseKubectl
+    SettingsClearKubectl
     KubeconfigDrag { ix: u64, phase: u8, dy: f32 }
     ZoomIn
     ZoomOut
@@ -474,6 +479,9 @@ fn blank_state() -> AppState {
         settings_open: false
         settings_error: ""
         settings_section: 0u64
+        kubectl_path: ""
+        kubectl_bundled: ""
+        kubectl_error: ""
         kube_drag_ix: std.u64.MAX
         kube_drag_to: std.u64.MAX
         contexts: []
@@ -4471,7 +4479,7 @@ fn onboarding_brand(mut v: ui.View<Msg>, width: f32) {
         v.spacer("brand_bottom", .Fixed { pt: 0.0 }, .Fill)
         v.row("brand_footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End }, |mut v| {
             let vs = txt(mut v, 12.0, ui.FACE_MEDIUM, text_dim())
-            selectable_text(mut v, "version", "v0.2.0", vs)
+            selectable_text(mut v, "version", "v${APP_VERSION}", vs)
         })
     })
 }
@@ -4779,12 +4787,14 @@ fn settings_sidebar(mut v: ui.View<Msg>, s: AppState, h: f32) {
         settings_sidebar_label(mut v, "grp_connection", "CONNECTION")
         let count_label = if paths.len() == 1u64 { "1" } else { "${paths.len()}" }
         settings_sidebar_item(mut v, 0u64, "folder", "Kubeconfigs", count_label, s.settings_section == 0u64)
+        let kubectl_detail = if !s.kubectl_path.is_empty() { "custom" } else if !s.kubectl_bundled.is_empty() { "bundled" } else { "PATH" }
+        settings_sidebar_item(mut v, 1u64, "terminal", "kubectl", kubectl_detail, s.settings_section == 1u64)
         settings_sidebar_label(mut v, "grp_workspace", "WORKSPACE")
         let zoom_label = "${s.ui_scale_milli / 10u64}%"
-        settings_sidebar_item(mut v, 1u64, "settings", "Appearance", zoom_label, s.settings_section == 1u64)
+        settings_sidebar_item(mut v, 2u64, "settings", "Appearance", zoom_label, s.settings_section == 2u64)
         settings_sidebar_label(mut v, "grp_help", "HELP")
-        settings_sidebar_item(mut v, 2u64, "list.bullet.rectangle", "Shortcuts", "", s.settings_section == 2u64)
-        settings_sidebar_item(mut v, 3u64, "info.circle", "About", "v${APP_VERSION}", s.settings_section == 3u64)
+        settings_sidebar_item(mut v, 3u64, "list.bullet.rectangle", "Shortcuts", "", s.settings_section == 3u64)
+        settings_sidebar_item(mut v, 4u64, "info.circle", "About", "v${APP_VERSION}", s.settings_section == 4u64)
         v.spacer("sidebar_push", .Fixed { pt: 0.0 }, .Fill)
         let hs = v.style(ui.Style { bg: .Some(clear()), pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 } })
         v.col("sidebar_hint", ui.Box { w: .Fill, h: .Hug, style: hs, gap: 3.0 }) { mut v =>
@@ -4987,6 +4997,60 @@ fn settings_info_row(mut v: ui.View<Msg>, key: str, label: str, value: str, mono
     }
 }
 
+fn settings_kubectl_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
+    let custom = !s.kubectl_path.trim().is_empty()
+    let bundled = !s.kubectl_bundled.is_empty()
+    let source_text = if custom { "Custom override" } else if bundled { "Bundled with Plexus" } else { "System PATH" }
+    let resolved = if custom { abbreviate_path(s.kubectl_path.clone()) } else if bundled { abbreviate_path(s.kubectl_bundled.clone()) } else { "kubectl" }
+    v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, |mut v| {
+        v.col("kubectl_intro", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            let ds = txt(mut v, 13.0, ui.FACE_REGULAR, text_muted())
+            let f = ui.Font.sized(13.0, ui.FACE_REGULAR)
+            let l1 = ellipsize(mut v, "Choose a custom kubectl binary, or use the copy bundled with Plexus.", f, inner_w)
+            let l2 = ellipsize(mut v, "PLEXUS_KUBECTL overrides this setting when set.", f, inner_w)
+            v.text("line1", l1, ds)
+            v.text("line2", l2, ds)
+        })
+        section_label(mut v, "KUBECTL BINARY")
+        if !s.kubectl_error.is_empty() {
+            settings_error_box(mut v, s.kubectl_error)
+        }
+        let card_st = settings_card_style(mut v)
+        v.col("kubectl_card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 14.0 }, |mut v| {
+            v.row("kubectl_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }, |mut v| {
+                let mark_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(c(0x1f1f22), blue(), 0.16)), corners: .Circle })
+                v.row("kubectl_mark", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, style: mark_st, align: .Center, justify: .Center }, |mut v| {
+                    lucide_icon(mut v, "ic", "terminal", 19.0, 14.5, 1u8, ui.IconTint.Color { color: blue() })
+                })
+                v.col("kubectl_text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    let ts = txt(mut v, 14.0, ui.FACE_MEDIUM, text_primary())
+                    v.text("title", "kubectl", ts)
+                    let ss = txt(mut v, 12.2, ui.FACE_REGULAR, text_muted())
+                    v.text("source", source_text, ss)
+                    let pf = ui.Font.sized(12.5, FACE_OPENMONO)
+                    let shown = ellipsize(mut v, resolved, pf, std.f32.max(inner_w - 120.0, 120.0))
+                    let ps = v.style(ui.Style { bg: .Some(clear()), hover_bg: .Some(clear()), pressed_bg: .Some(clear()), pad: ui.Insets.zero(), font: pf, color: .Some(text_secondary()) })
+                    selectable_text(mut v, "path", shown, ps)
+                })
+            })
+            v.row("kubectl_actions", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }, |mut v| {
+                if custom {
+                    action_button(mut v, "kubectl_clear", "Use default", "arrow.clockwise", .Neutral, .SettingsClearKubectl)
+                }
+                action_button(mut v, "kubectl_choose", "Choose kubectl…", "folder", .Neutral, .SettingsChooseKubectl)
+            })
+        })
+        let note = if !s.kubectl_path.is_empty() {
+            "The custom binary is used for all kubectl commands, watches, logs, metrics, actions, and terminals."
+        } else {
+            "Resolution order: PLEXUS_KUBECTL, custom override, bundled kubectl, then kubectl on PATH."
+        }
+        let ns = txt(mut v, 12.2, ui.FACE_REGULAR, text_dim())
+        let shown = ellipsize(mut v, note, ui.Font.sized(12.2, ui.FACE_REGULAR), inner_w)
+        v.text("kubectl_note", shown, ns)
+    })
+}
+
 fn settings_appearance_body(mut v: ui.View<Msg>, s: AppState, inner_w: f32) {
     let _ = inner_w
     v.col("settings_body", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, |mut v| {
@@ -5124,19 +5188,23 @@ fn settings_content(mut v: ui.View<Msg>, s: AppState, panel_w: f32, panel_h: f32
     let content_w = panel_w - 212.0 - 1.0
     let inner_w = std.f32.max(content_w - 48.0, 200.0)
     let title = if s.settings_section == 1u64 {
-        "Appearance"
+        "kubectl"
     } else if s.settings_section == 2u64 {
+        "Appearance"
+    } else if s.settings_section == 3u64 {
         "Shortcuts"
-    } else if s.settings_section >= 3u64 {
+    } else if s.settings_section >= 4u64 {
         "About"
     } else {
         "Kubeconfigs"
     }
     let subtitle = if s.settings_section == 1u64 {
-        "Zoom and window preferences."
+        "Choose which kubectl binary Plexus runs."
     } else if s.settings_section == 2u64 {
+        "Zoom and window preferences."
+    } else if s.settings_section == 3u64 {
         "Keyboard shortcuts available across Plexus."
-    } else if s.settings_section >= 3u64 {
+    } else if s.settings_section >= 4u64 {
         "Version and build details."
     } else {
         "Manage the files merged for kubectl and your clusters."
@@ -5158,10 +5226,12 @@ fn settings_content(mut v: ui.View<Msg>, s: AppState, panel_w: f32, panel_h: f32
             icon_click(mut v, "settings_close", "xmark", 30.0, 12.0, text_muted(), c(0x39393d), .CloseSettings, "Close settings")
         })
         if s.settings_section == 1u64 {
-            settings_appearance_body(mut v, s, inner_w)
+            settings_kubectl_body(mut v, s, inner_w)
         } else if s.settings_section == 2u64 {
+            settings_appearance_body(mut v, s, inner_w)
+        } else if s.settings_section == 3u64 {
             settings_shortcuts_body(mut v, inner_w)
-        } else if s.settings_section >= 3u64 {
+        } else if s.settings_section >= 4u64 {
             settings_about_body(mut v, s, inner_w)
         } else {
             settings_kubeconfigs_body(mut v, s, inner_w)
@@ -6286,6 +6356,11 @@ fn boot_state() -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, st
     s.window_w = prefs.window_w
     s.window_h = prefs.window_h
     s.col_widths = prefs.col_widths.clone()
+    s.kubectl_path = prefs.kubectl_path.clone()
+    let bundled_kubectl = bundled_kubectl_path(std.sys.Process.self_path() ?? "")
+    if !bundled_kubectl.is_empty() && (std.sys.Fs.exists(bundled_kubectl) catch { std.sys.IoError { .. } => false }) {
+        s.kubectl_bundled = bundled_kubectl
+    }
     let paths = normalize_kubeconfig_paths(prefs.kubeconfigs.clone())
     if paths.is_empty() {
         return s
@@ -6325,15 +6400,97 @@ fn boot_state() -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, st
     s
 }
 
-fn boot_demo_state() -> AppState needs { std.sys.Fs, std.sys.Env } {
+fn boot_demo_state() -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let s = initial_state()
     let prefs = load_persisted_settings()
     s.ui_scale_milli = prefs.zoom_milli
     s.window_w = prefs.window_w
     s.window_h = prefs.window_h
     s.col_widths = prefs.col_widths.clone()
+    s.kubectl_path = prefs.kubectl_path.clone()
+    let bundled_kubectl = bundled_kubectl_path(std.sys.Process.self_path() ?? "")
+    if !bundled_kubectl.is_empty() && (std.sys.Fs.exists(bundled_kubectl) catch { std.sys.IoError { .. } => false }) {
+        s.kubectl_bundled = bundled_kubectl
+    }
     s.kubeconfig_paths = normalize_kubeconfig_paths(prefs.kubeconfigs.clone())
     s
+}
+
+fn apply_kubectl_override(mut s: AppState, path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    let clean = path.trim().clone()
+    if !clean.is_empty() && !(std.sys.Fs.exists(clean) catch { std.sys.IoError { .. } => false }) {
+        return .Err("kubectl not found at ${clean}.")
+    }
+    save_kubectl_path(clean.clone())?
+    s.kubectl_path = clean.clone()
+    s.kubectl_error = ""
+    .Ok(())
+}
+
+fn kubectl_choose_dir(s: AppState) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = home_dir()
+    let candidates: [str; 4] = [
+        std.path.parent(s.kubectl_path.clone()) catch { NotFound {} => "/nonexistent" },
+        std.path.parent(s.kubectl_bundled.clone()) catch { NotFound {} => "/nonexistent" },
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    for i in 0..candidates.len() {
+        if !candidates[i].is_empty() && (std.sys.Fs.exists(candidates[i]) catch { std.sys.IoError { .. } => false }) {
+            return candidates[i].clone()
+        }
+    }
+    if home.is_empty() { "." } else { home }
+}
+
+fn choose_kubectl_binary(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { ui.desktop.Host, std.sys.Fs, std.sys.Env } {
+    let start_dir = kubectl_choose_dir(s)
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Choose kubectl")
+        prompt: .Some("Choose")
+        directory: .Some(start_dir)
+        can_choose_files: true
+        can_choose_directories: false
+        allows_multiple: false
+        allowed_extensions: []
+    }
+    let picked = ui.desktop.open_files(opts) catch {
+        ui.desktop.Error.Unsupported => {
+            s.kubectl_error = "File dialogs aren't supported in this environment."
+            return
+        }
+        ui.desktop.Error.InvalidUrl { message } => {
+            s.kubectl_error = message
+            return
+        }
+        ui.desktop.Error.InvalidInput { message } => {
+            s.kubectl_error = message
+            return
+        }
+        ui.desktop.Error.Failed { message } => {
+            s.kubectl_error = if message.is_empty() { "Couldn't open the file picker." } else { message }
+            return
+        }
+    }
+    let paths = match picked {
+        .Some(p) => p
+        .None => return
+    }
+    if paths.is_empty() {
+        return
+    }
+    let path = paths[0u64].clone()
+    match apply_kubectl_override(mut s, path.clone()) {
+        .Ok(_) => show_notice(mut s, "kubectl override set to ${file_tail(path)}.", .Ok, mut cmds)
+        .Err(err) => { s.kubectl_error = err }
+    }
+}
+
+fn clear_kubectl_override(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    match apply_kubectl_override(mut s, "") {
+        .Ok(_) => show_notice(mut s, "Using the default kubectl.", .Info, mut cmds)
+        .Err(err) => { s.kubectl_error = err }
+    }
 }
 
 fn onboarding_pick_failed(mut s: AppState, from_workspace: bool, message: str) {
@@ -6976,7 +7133,7 @@ fn apply_live_metrics(mut s: AppState, out: str, metrics: Vec<PodMetric>, metric
     }
 }
 
-fn poll_metrics_job(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn poll_metrics_job(mut s: AppState, id: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if s.metrics_job != id {
         remove_metrics_job(id)
         return
@@ -8571,7 +8728,7 @@ fn terminal_handle_pane_input(mut s: AppState, input: ui.terminal.PaneInput, mut
     s.terminal_dirty = true
 }
 
-fn open_pod_shell(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, pty.PtySys, std.os.Libc } {
+fn open_pod_shell(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
     s.pod_menu = .None
     if ix >= s.resources.len() {
         return
@@ -8593,7 +8750,7 @@ fn open_pod_shell(mut s: AppState, ix: u64, mut cmds: ui.Cmds<Msg>) needs { std.
     terminal_open(mut s, 1u8, title, "Pod", r.name, r.ns, ctx.name, program, args, mut cmds)
 }
 
-fn open_yaml_edit(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, pty.PtySys, std.os.Libc } {
+fn open_yaml_edit(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
     s.detail_menu = false
     let d = match current_detail(s) {
         .Some(x) => x,
@@ -8683,6 +8840,12 @@ fn on_with_io(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui
         .SettingsRemoveKubeconfig { ix } => {
             let program = kubectl_program()
             settings_remove_kubeconfig(mut s, ix, program, mut cmds)
+        }
+        .SettingsChooseKubectl => {
+            choose_kubectl_binary(mut s, mut cmds)
+        }
+        .SettingsClearKubectl => {
+            clear_kubectl_override(mut s, mut cmds)
         }
         .KubeconfigDrag { ix, phase, dy } => {
             if move_kubeconfig_drag(mut s, ix, phase, dy) is .Some(mv) {
@@ -9689,6 +9852,7 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .OpenSettings => {
             s.settings_open = true
             s.settings_error = ""
+            s.kubectl_error = ""
             s.settings_section = 0u64
             s.kube_drag_ix = std.u64.MAX
             s.kube_drag_to = std.u64.MAX
@@ -9704,8 +9868,10 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .SettingsAddKubeconfig => {}
         .SettingsRemoveKubeconfig { ix } => {}
+        .SettingsChooseKubectl => {}
+        .SettingsClearKubectl => {}
         .SettingsSection { ix } => {
-            if ix < 4u64 {
+            if ix < 5u64 {
                 s.settings_section = ix
                 s.kube_drag_ix = std.u64.MAX
                 s.kube_drag_to = std.u64.MAX
