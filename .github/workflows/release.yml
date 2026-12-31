@@ -98,14 +98,235 @@ jobs:
           hdiutil create -volname "Plexus" -srcfolder dist/dmg -ov -format UDZO dist/Plexus.dmg
           ls -lh dist/Plexus.dmg
 
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/Plexus.app.zip
+            dist/Plexus.dmg
+          if-no-files-found: error
+
+  linux:
+    name: Linux release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg unzip patchelf xz-utils \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev libdbus-1-dev \
+            libx11-dev libxrandr-dev libvulkan-dev mesa-vulkan-drivers
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /etc/apt/keyrings/llvm.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" | sudo tee /etc/apt/sources.list.d/llvm-19.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19
+          sudo ln -sf "$(command -v clang-19)" /usr/local/bin/clang
+          if command -v ld.lld-19 >/dev/null 2>&1; then sudo ln -sf "$(command -v ld.lld-19)" /usr/local/bin/ld.lld; fi
+          curl -fsSL -o /tmp/wgpu-linux.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          sudo unzip -q -o /tmp/wgpu-linux.zip -d /usr/local
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/install-blood.sh https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh /tmp/install-blood.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build Plexus for Linux
+        env:
+          TAG: ${{ github.ref_name }}
+          BLOOD_CC: /usr/local/bin/clang
+          CC: /usr/local/bin/clang
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          printf '/// Current Plexus release version (written from the git tag during release builds).\nnamespace plexus\n\npub const APP_VERSION: str = "%s"\n' "$VERSION" > src/version.blood
+          blood build -o dist/plexus
+
+      - name: Package Plexus-linux-x64.tar.gz
+        run: |
+          set -euo pipefail
+          mkdir -p dist/Plexus/resources
+          cp dist/plexus dist/Plexus/plexus
+          cp /usr/local/lib/libwgpu_native.so dist/Plexus/resources/libwgpu_native.so
+          cp assets/fonts/OpenMono-Regular.ttf dist/Plexus/resources/OpenMono-Regular.ttf
+          if [ -f assets/fonts/OFL.txt ]; then cp assets/fonts/OFL.txt dist/Plexus/resources/OpenMono-OFL.txt; fi
+          KUBECTL_VERSION="v1.38.0"
+          KUBECTL_URL="https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          curl -fsSL "$KUBECTL_URL" -o dist/Plexus/resources/kubectl
+          curl -fsSL "${KUBECTL_URL}.sha256" -o dist/kubectl.sha256
+          printf '%s  %s\n' "$(cat dist/kubectl.sha256)" "dist/Plexus/resources/kubectl" | sha256sum -c -
+          chmod +x dist/Plexus/resources/kubectl
+          curl -fsSL "https://raw.githubusercontent.com/kubernetes/kubernetes/${KUBECTL_VERSION}/LICENSE" -o dist/Plexus/resources/kubectl-LICENSE.txt
+          patchelf --set-rpath '$ORIGIN/resources' dist/Plexus/plexus
+          missing="$(ldd dist/Plexus/plexus | grep 'not found' || true)"
+          if [ -n "$missing" ]; then
+            echo "$missing"
+            exit 1
+          fi
+          tar -C dist -czf dist/Plexus-linux-x64.tar.gz Plexus
+          ls -lh dist/Plexus-linux-x64.tar.gz
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/Plexus-linux-x64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows release
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare Windows toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw 'No Visual Studio installation with VC.Tools.x86.x64 found.' }
+          Import-Module (Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) { $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          }
+          foreach ($v in @('INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir')) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) { "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          $pinned = $false
+          if (-not (Test-Path (Join-Path $llvmBin 'clang.exe')) -or -not (Test-Path (Join-Path $llvmBin 'lld-link.exe'))) {
+            $llvmVersion = '21.1.8'
+            $llvmRoot = "C:\blood-ci-tools\llvm-$llvmVersion"
+            $llvmBin = Join-Path $llvmRoot 'bin'
+            $pinned = $true
+            if (-not (Test-Path (Join-Path $llvmBin 'clang.exe'))) {
+              $archive = "clang+llvm-$llvmVersion-x86_64-pc-windows-msvc.tar.xz"
+              $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvmVersion/$archive"
+              $tar = Join-Path $env:RUNNER_TEMP $archive
+              New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+              Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tar
+              tar.exe -xf $tar --strip-components=1 -C $llvmRoot
+              if ($LASTEXITCODE -ne 0) { throw 'Failed to extract LLVM archive' }
+            }
+          }
+          foreach ($req in @('clang.exe', 'lld-link.exe')) {
+            if (-not (Test-Path (Join-Path $llvmBin $req))) { throw "Missing LLVM component $req in $llvmBin" }
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_CC=$(Join-Path $llvmBin 'clang.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$(Join-Path $llvmBin 'clang.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if ($pinned) {
+            "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          & (Join-Path $llvmBin 'clang.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'clang.exe --version failed' }
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1' -OutFile $installer
+          $installRoot = Join-Path $env:LOCALAPPDATA 'Programs\Blood'
+          & pwsh -NoProfile -File $installer -Version '0.0.28' -InstallRoot $installRoot -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "Blood installer failed ($LASTEXITCODE)" }
+          $bloodBin = Join-Path $installRoot 'bin'
+          if (-not (Test-Path (Join-Path $bloodBin 'blood.exe'))) { throw 'Blood executable missing after install' }
+          $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build Plexus for Windows
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:TAG.TrimStart('v')
+          $versionSource = "/// Current Plexus release version (written from the git tag during release builds).`nnamespace plexus`n`npub const APP_VERSION: str = `"$version`"`n"
+          [System.IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE 'src\version.blood'), $versionSource, [System.Text.UTF8Encoding]::new($false))
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & blood build -o dist/plexus.exe
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+
+      - name: Package Plexus-windows-x64.zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'dist\Plexus\resources' | Out-Null
+          Copy-Item 'dist\plexus.exe' 'dist\Plexus\Plexus.exe'
+          Copy-Item 'assets\fonts\OpenMono-Regular.ttf' 'dist\Plexus\resources\OpenMono-Regular.ttf'
+          if (Test-Path 'assets\fonts\OFL.txt') { Copy-Item 'assets\fonts\OFL.txt' 'dist\Plexus\resources\OpenMono-OFL.txt' }
+          $kubectlVersion = 'v1.38.0'
+          $base = "https://dl.k8s.io/release/$kubectlVersion/bin/windows/amd64/kubectl.exe"
+          Invoke-WebRequest -UseBasicParsing -Uri $base -OutFile 'dist\Plexus\resources\kubectl.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri "$base.sha256" -OutFile 'dist\kubectl.sha256'
+          $want = (Get-Content 'dist\kubectl.sha256' -Raw).Trim().Split()[0].ToLowerInvariant()
+          $got = (Get-FileHash 'dist\Plexus\resources\kubectl.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $want) { throw "kubectl checksum mismatch: $got != $want" }
+          Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/kubernetes/kubernetes/$kubectlVersion/LICENSE" -OutFile 'dist\Plexus\resources\kubectl-LICENSE.txt'
+          & pwsh -NoProfile -File '.github\scripts\windows-gui-subsystem.ps1' -Path 'dist\Plexus\Plexus.exe' -Subsystem 2
+          if ($LASTEXITCODE -ne 0) { throw 'Could not mark Plexus.exe as a Windows GUI application' }
+          Compress-Archive -Path 'dist\Plexus' -DestinationPath 'dist\Plexus-windows-x64.zip' -Force
+          Get-Item 'dist\Plexus-windows-x64.zip' | Format-List Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/Plexus-windows-x64.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [macos, linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: dist
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: dist
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          ls -lh dist
+          assets=(dist/Plexus.app.zip dist/Plexus.dmg dist/Plexus-linux-x64.tar.gz dist/Plexus-windows-x64.zip)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/Plexus.app.zip dist/Plexus.dmg --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" dist/Plexus.app.zip dist/Plexus.dmg --title "Plexus $TAG" --generate-notes
+            gh release create "$TAG" "${assets[@]}" --title "Plexus $TAG" --generate-notes
           fi

@@ -402,6 +402,8 @@ test "kubeconfig lists normalize, dedupe, join, split, and persist in order" {
     let clean = normalize_kubeconfig_paths(dirs)
     assert clean.len() == 3u64 && clean[0u64] == "/tmp/a" && clean[1u64] == "/tmp/b" && clean[2u64] == "/tmp/c"
     assert kubeconfig_env_value(clean.clone()) == "/tmp/a:/tmp/b:/tmp/c"
+    assert kubeconfig_env_value_for(clean.clone(), true) == "/tmp/a;/tmp/b;/tmp/c"
+    assert kubeconfig_separator(false) == ":" && kubeconfig_separator(true) == ";"
     let split = split_kubeconfig_env("/tmp/a:/tmp/b:/tmp/a")
     assert split.len() == 2u64 && split[0u64] == "/tmp/a" && split[1u64] == "/tmp/b"
     assert split.is_empty() == false
@@ -665,10 +667,13 @@ test "watch stream size tracks event file growth and removal" {
 test "packaged app font path points at Contents/Resources" {
     assert bundled_openmono_path("/Applications/Plexus.app/Contents/MacOS/plexus") == "/Applications/Plexus.app/Contents/Resources/OpenMono-Regular.ttf"
     assert bundled_openmono_path("").is_empty()
+    assert packaged_resource_path("/opt/Plexus/plexus", "OpenMono-Regular.ttf", false) == "/opt/Plexus/resources/OpenMono-Regular.ttf"
+    assert packaged_resource_path("", "OpenMono-Regular.ttf", false).is_empty()
 }
 
 test "bundled kubectl path points at Contents/Resources and resolution follows precedence" {
     assert bundled_kubectl_path("/Applications/Plexus.app/Contents/MacOS/plexus") == "/Applications/Plexus.app/Contents/Resources/kubectl"
+    assert packaged_resource_path("/opt/Plexus/plexus", "kubectl", false) == "/opt/Plexus/resources/kubectl"
     assert bundled_kubectl_path("").is_empty()
     assert resolve_kubectl_program("/env/kubectl", "/user/kubectl", "/app/kubectl", true) == "/env/kubectl"
     assert resolve_kubectl_program("", "/user/kubectl", "/app/kubectl", true) == "/user/kubectl"
